@@ -86,7 +86,10 @@ jobs:
             -DGGML_CCACHE=ON ^
             -DLLAMA_BUILD_SERVER=ON ^
             -DLLAMA_BUILD_TESTS=OFF ^
-            -DLLAMA_BUILD_EXAMPLES=OFF
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DGGML_CUDA_CCCL_VERSION=v3.3.4
+          rem The QSA selector (lightning-indexer.cu) is built only with CUB 3.3.4.
+          findstr /c:"#define CUB_VERSION 300304" build\_deps\cccl-src\cub\cub\version.cuh || exit /b 1
 
       - name: Compile bel-server and llama.dll
         shell: cmd
@@ -112,7 +115,7 @@ jobs:
           Get-ChildItem build\bin -Include *.exe,*.dll -Recurse | Copy-Item -Destination $out
           Copy-Item build\qsa-test\test-qsa-host-store.exe $out
           foreach ($pattern in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
-            Get-ChildItem "$env:CUDA_ROOT\bin" -Filter $pattern -ErrorAction SilentlyContinue | Copy-Item -Destination $out
+            Get-ChildItem "$env:CUDA_ROOT\bin","$env:CUDA_ROOT\bin\x64" -Filter $pattern -ErrorAction SilentlyContinue | Copy-Item -Destination $out
           }
           git rev-parse HEAD | Out-File "$out\COMMIT.txt" -Encoding ascii
           Get-ChildItem $out | Format-Table Name, Length
