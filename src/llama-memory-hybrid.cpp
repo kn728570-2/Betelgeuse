@@ -6,6 +6,7 @@
 
 #ifdef GGML_USE_CUDA
 #include "qsa-host-store.h"
+#include "qsa-host-geometry.h"
 #endif
 
 #include <algorithm>
@@ -111,7 +112,16 @@ llama_memory_hybrid::llama_memory_hybrid(
     // Tile unions are capped by the graph builders (FAST dense <= 32768 cells,
     // LONG adaptive <= 131328 cells), so workspace beyond that is wasted
     // VRAM/pinned RAM at large contexts. Cap tile_rows there.
-    const uint32_t tile_rows = (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, 131328), 256);
+    // Qwen3.5-MoE host attention gathers at most 65,536 cells (single-gather
+    // path) or one fixed-size chunk, so its tile comes from the geometry plan:
+    // 65,536 cells at any context above that, instead of 131,328.
+    const bool qwen35_host = model.arch == LLM_ARCH_QWEN35MOE;
+    const int64_t qwen35_chunk_cells = qwen35_host ? qsa_host::geometry::chunk_cells_setting() : 0;
+    const uint32_t write_rows_cfg = std::min(kv_size, host_write_rows ? host_write_rows : kv_size);
+    const uint32_t tile_rows = qwen35_host
+            ? (uint32_t) std::max<int64_t>(qsa_host::geometry::qwen35_tile_rows(kv_size, qwen35_chunk_cells),
+                      GGML_PAD(int64_t(write_rows_cfg), 256))
+            : (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, 131328), 256);
     const char * hot_env = std::getenv("BEL_QSA_HOT_MIB");
     const char * gpu_hist_env = std::getenv("BEL_QSA_GPU_HISTORY_MIB");
     size_t hot_budget = 0;
@@ -172,6 +182,17 @@ llama_memory_hybrid::llama_memory_hybrid(
         if (!nvme_mib || nvme_mib > 262144) throw std::invalid_argument("BEL_QSA_NVME_MIB must be an integer from 1 to 262144");
         nvme_budget = nvme_mib*mib;
     }
+    const char * split_env = std::getenv("BEL_QSA_SPLIT_PLANES");
+    const bool split_planes = split_env && std::strcmp(split_env, "1") == 0;
+    if (split_env && *split_env && std::strcmp(split_env, "0") != 0 && std::strcmp(split_env, "1") != 0) {
+        throw std::invalid_argument("BEL_QSA_SPLIT_PLANES must be 0 or 1");
+    }
+    if (split_planes && !nvme_path_set) {
+        throw std::invalid_argument("BEL_QSA_SPLIT_PLANES requires BEL_QSA_NVME_PATH and BEL_QSA_NVME_MIB");
+    }
+    if (split_planes && host_kv_format != qsa_host::KV_NVFP4) {
+        throw std::invalid_argument("BEL_QSA_SPLIT_PLANES requires the NVFP4 KV format (-ctk nvfp4 -ctv nvfp4)");
+    }
     const bool direct = direct_requested && host_kv_format == qsa_host::KV_NVFP4 &&
             model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 && offload && n_seq_max == 1 &&
             !host_uva && !nvme_path_set;
@@ -199,10 +220,33 @@ llama_memory_hybrid::llama_memory_hybrid(
             size_t(tile_rows) * (k_row_bytes + v_row_bytes) +
             tile_stage_bytes +
             size_t(tile_rows) * 16 + size_t(64)*mib);
+    if (!direct) {
+        // Whole-context page geometry, computed before any allocation: either
+        // the target context fits the RAM/NVMe budgets as launched, or this
+        // throws now with the exact shortfall. The store recomputes the same
+        // plan from the same inputs.
+        qsa_host::geometry::store_input gin;
+        gin.layers = (int64_t) layer_ids.size();
+        gin.cells = kv_size;
+        gin.block_rows = block_rows;
+        gin.row_bytes = (int64_t) (k_row_bytes + v_row_bytes);
+        gin.hot_blocks = hot_blocks;
+        gin.ram_budget = (int64_t) host_budget;
+        gin.nvme_budget = nvme_path_set ? (int64_t) nvme_budget : 0;
+        gin.split = split_planes;
+        qsa_host::geometry::log_store_plan(qsa_host::geometry::plan_store(gin), __func__);
+        if (qwen35_host) {
+            const auto attn = qsa_host::geometry::plan_attn_chunks(kv_size, qwen35_chunk_cells);
+            LLAMA_LOG_INFO("%s: KV attention geometry: n_ctx=%u -> %s, %lld cells x %lld chunk(s) per layer, store tile %u cells (%.2f MiB)\n",
+                    __func__, kv_size, attn.dense ? "single gather" : "fixed chunks",
+                    (long long) attn.chunk_cells, (long long) attn.chunks, tile_rows,
+                    double(tile_rows)*(k_row_bytes + v_row_bytes)/(1024.0*1024.0));
+        }
+    }
     const qsa_host::config cfg{
         (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, tile_rows, 4,
         k_row_bytes + v_row_bytes, host_budget, pin_budget, host_uva,
-        std::min(kv_size, host_write_rows ? host_write_rows : kv_size),
+        write_rows_cfg,
         2304*16,
         nvme_path_set ? nvme_path : nullptr,
         nvme_budget,
@@ -211,6 +255,7 @@ llama_memory_hybrid::llama_memory_hybrid(
                              : [] { const char * e = std::getenv("BEL_QSA_GPU_RESIDENT"); return e && *e && std::strcmp(e, "0") != 0; }(),
         direct,
         direct ? direct_init_cells : 0,
+        split_planes,
     };
     size_t free_before = 0;
     size_t total_vram = 0;
@@ -236,11 +281,13 @@ llama_memory_hybrid::llama_memory_hybrid(
     for (uint32_t i = 0; i < layer_ids.size(); ++i) host_layer_map[layer_ids[i]] = i;
     mem_attn->set_host_store(host_store.get());
     const auto stats = host_store->statistics();
-    LLAMA_LOG_INFO("%s: QSA host store mode=%s%s history=%.2f MiB RAM-history=%.2f MiB metadata=%.2f MiB NVMe-capacity=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB (reserved=%.2f MiB mapped=%u/%u) GPU-work=%.2f MiB hot-budget=%zuMiB available-before=%.2f/%.2f MiB\n",
+    LLAMA_LOG_INFO("%s: QSA host store mode=%s%s%s history=%.2f MiB RAM-history=%.2f MiB metadata=%.2f MiB scale-plane=%.2f MiB NVMe-capacity=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB (reserved=%.2f MiB mapped=%u/%u) GPU-work=%.2f MiB hot-budget=%zuMiB available-before=%.2f/%.2f MiB\n",
             __func__, direct ? "direct" : host_uva ? "uva" : (nvme_path_set ? "dma+nvme" : "dma"),
             direct ? (stats.direct_vmm ? "-vmm" : "-realloc") : "",
+            split_planes ? "+split-planes" : "",
             stats.history_bytes/(1024.0*1024.0),
             stats.ram_history_bytes/(1024.0*1024.0), stats.host_metadata_bytes/(1024.0*1024.0),
+            stats.scale_plane_bytes/(1024.0*1024.0),
             stats.nvme_capacity_bytes/(1024.0*1024.0),
             stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0),
             stats.gpu_hot_reserved_bytes/(1024.0*1024.0), stats.direct_mapped_cells, kv_size,
@@ -461,6 +508,7 @@ void llama_memory_hybrid::prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0,
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :
+    mem(mem),
     ctx_attn(mem->get_mem_attn()->init_full()),
     ctx_recr(mem->get_mem_recr()->init_full()),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
@@ -470,6 +518,7 @@ llama_memory_hybrid_context::llama_memory_hybrid_context(
         llama_memory_hybrid * mem,
               llama_context * lctx,
                        bool   optimize) :
+    mem(mem),
     ctx_attn(mem->get_mem_attn()->init_update(lctx, optimize)),
     ctx_recr(mem->get_mem_recr()->init_update(lctx, optimize)),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
@@ -479,6 +528,7 @@ llama_memory_hybrid_context::llama_memory_hybrid_context(
               llama_memory_hybrid * mem,
                   slot_info_vec_t   sinfos_attn,
         std::vector<llama_ubatch>   ubatches) :
+    mem(mem),
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
     ctx_attn(new llama_kv_cache_context(mem->get_mem_attn(), std::move(sinfos_attn), this->ubatches)),
@@ -525,4 +575,12 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
 
 const llama_memory_recurrent_context * llama_memory_hybrid_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
+}
+
+qsa_host::store * llama_memory_hybrid_context::get_host_store() const {
+    return mem ? mem->get_host_store() : nullptr;
+}
+
+uint32_t llama_memory_hybrid_context::get_host_store_layer(int32_t il) const {
+    return mem->get_host_store_layer(il);
 }

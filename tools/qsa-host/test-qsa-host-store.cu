@@ -1,4 +1,5 @@
 #include "qsa-host-store.h"
+#include "qsa-host-geometry.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -408,6 +409,212 @@ void q4_compact_layout() {
     printf("Q4 compact layout and selector mask exact rows=%zu cap=%u\n", selected.size(), cap);
 }
 
+// Pure layout check (no CUDA, no store): split/join must be exact inverses
+// and land on the 8,192 B payload / 1,024 B scale geometry of a 16-row block.
+void split_plane_layout() {
+    constexpr size_t rows = 16;
+    check(qsa_host::nvfp4_row_payload_bytes == 512);
+    check(qsa_host::nvfp4_row_scale_bytes == 64);
+    check(qsa_host::nvfp4_row_bytes == row_bytes);
+    std::vector<unsigned char> interleaved(rows*row_bytes);
+    for (size_t i = 0; i < interleaved.size(); ++i) interleaved[i] = (unsigned char) ((i*37 + (i >> 8)*11 + 5)%251);
+    std::vector<unsigned char> payload(rows*512), scales(rows*64), joined(rows*row_bytes);
+    qsa_host::split_nvfp4_block(interleaved.data(), payload.data(), scales.data(), rows);
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t s = 0; s < 4; ++s) {
+            const unsigned char * sub = interleaved.data() + r*row_bytes + s*144;
+            check(std::memcmp(payload.data() + (r*4 + s)*128, sub, 128) == 0);
+            check(std::memcmp(scales.data() + (r*4 + s)*16, sub + 128, 16) == 0);
+        }
+    }
+    qsa_host::join_nvfp4_block(payload.data(), scales.data(), joined.data(), rows);
+    check(std::memcmp(joined.data(), interleaved.data(), interleaved.size()) == 0);
+    printf("split-plane layout exact payload=%zu scales=%zu\n", payload.size(), scales.size());
+}
+
+void split_plane_store() {
+    constexpr uint32_t cells = 256;
+    constexpr size_t budget = 64*1024;
+    constexpr size_t disk_budget = 128*1024;
+    const qsa_host::config cfg{1, cells, 16, 2, 32, 1, row_bytes, budget, 1024*1024, false,
+            8, 64, "build", disk_budget, qsa_host::KV_NVFP4, false, false, 0, true};
+    qsa_host::store s(cfg);
+    const auto st0 = s.statistics();
+    check(st0.scale_plane_bytes == 16*1024);       // 16 blocks x 1,024 B scales
+    check(st0.disk_payload_stride == 8192);        // payload-only NVMe extent
+    check(st0.ram_slot_stride == 8192);            // payload-only RAM slots (2 pages, was 12,288 B = 3)
+    check(st0.ram_history_bytes > 0 && st0.ram_history_bytes%8192 == 0);
+    std::vector<unsigned char> history(cells*row_bytes), actual(row_bytes);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*41 + 23)%253;
+    s.seed(0, history.data(), history.size());
+    check(s.statistics().nvme_write_bytes > 0 && s.statistics().nvme_write_bytes%8192 == 0);
+    std::vector<unsigned char> changed(row_bytes, 239);
+    s.write(0, 12, changed.data());
+    std::memcpy(history.data() + 12*row_bytes, changed.data(), row_bytes);
+    s.seq_cp(0, 20, 24, 32);
+    std::memmove(history.data() + 32*row_bytes, history.data() + 20*row_bytes, 4*row_bytes);
+    cudaStream_t stream;
+    cu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    unsigned char * pinned = nullptr;
+    cu(cudaMallocHost(&pinned, 3*row_bytes));
+    {
+        auto tile = s.gather(0, {0, 4, 8});
+        cu(cudaMemcpyAsync(pinned, tile.data(stream), 3*row_bytes, cudaMemcpyDeviceToHost, stream));
+    }
+    cu(cudaStreamSynchronize(stream));
+    for (uint32_t i = 0; i < 3; ++i) {
+        check(std::memcmp(pinned + size_t(i)*row_bytes, history.data() + size_t(i*4)*row_bytes, row_bytes) == 0);
+    }
+    for (uint32_t cell = 0; cell < cells; ++cell) {
+        s.read(0, cell, actual.data());
+        check(std::memcmp(actual.data(), history.data() + size_t(cell)*row_bytes, row_bytes) == 0);
+    }
+    const auto st = s.statistics();
+    check(st.nvme_read_ops > 0 && st.nvme_read_bytes == st.nvme_read_ops*8192);
+    check(st.nvme_write_ops > 0 && st.nvme_write_bytes == st.nvme_write_ops*8192);
+    check(st.nvme_resident_bytes%8192 == 0 && st.nvme_resident_bytes <= disk_budget);
+    check(st.scale_plane_bytes == 16*1024);
+    cu(cudaFreeHost(pinned));
+    cu(cudaStreamDestroy(stream));
+    printf("split-plane NVMe round-trip exact RAM=%zu KiB scale-plane=%zu KiB disk-resident=%zu KiB reads=%llu writes=%llu\n",
+            st.ram_history_bytes/1024, st.scale_plane_bytes/1024, st.nvme_resident_bytes/1024,
+            (unsigned long long) st.nvme_read_ops, (unsigned long long) st.nvme_write_ops);
+    // Rejections: split requires NVFP4 and NVMe backing.
+    for (int bad = 0; bad < 2; ++bad) {
+        auto cfg2 = cfg;
+        if (bad == 0) cfg2.kv_format = qsa_host::KV_Q4_0;
+        else { cfg2.nvme_path = nullptr; cfg2.nvme_budget = 0; }
+        bool rejected = false;
+        try { qsa_host::store unused(cfg2); } catch (const std::invalid_argument &) { rejected = true; }
+        check(rejected);
+    }
+}
+
+// E2E-shaped regression: several layers, sequential write_rows batches
+// (as the graph store callback does), gather after each batch, heavy
+// RAM->NVMe overflow. Runs with split planes on and off against the same
+// expected bytes. (split_plane_store above only covers 1 layer via seed.)
+void split_plane_e2e_like(bool split) {
+    constexpr uint32_t layers = 3, cells = 2048;
+    const qsa_host::config cfg{layers, cells, 16, 8, 2048, 4, row_bytes,
+            768*1024, size_t(128)*1024*1024, false, 256, 8192, "build",
+            size_t(16)*1024*1024, qsa_host::KV_NVFP4, false, false, 0, split};
+    qsa_host::store s(cfg);
+    std::vector<unsigned char> expected(size_t(layers)*cells*row_bytes);
+    auto fill_row = [&](uint32_t layer, uint32_t cell, unsigned char * dst) {
+        for (size_t i = 0; i < row_bytes; ++i) {
+            uint32_t x = layer*2654435761u ^ cell*40503u ^ uint32_t(i)*97u ^ uint32_t(i >> 3)*17u;
+            x ^= x >> 13;
+            dst[i] = (unsigned char) (x & 0xff);
+        }
+    };
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        for (uint32_t cell = 0; cell < cells; ++cell) {
+            fill_row(layer, cell, expected.data() + (size_t(layer)*cells + cell)*row_bytes);
+        }
+    }
+    cudaStream_t stream;
+    cu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    unsigned char * pinned = nullptr;
+    cu(cudaMallocHost(&pinned, 4*row_bytes));
+    uint32_t batch_cells[256];
+    auto check_gather = [&](uint32_t layer, std::vector<uint32_t> probe) {
+        {
+            auto t = s.gather(layer, probe);
+            t.copy_to_host(pinned, probe.size()*row_bytes);
+        }
+        for (size_t i = 0; i < probe.size(); ++i) {
+            const unsigned char * exp = expected.data() + (size_t(layer)*cells + probe[i])*row_bytes;
+            if (std::memcmp(pinned + i*row_bytes, exp, row_bytes) != 0) {
+                std::fprintf(stderr, "e2e-like gather mismatch split=%d layer=%u cell=%u\n",
+                        split ? 1 : 0, layer, probe[i]);
+                check(false);
+            }
+        }
+    };
+    for (uint32_t base = 0; base < cells; base += 256) {
+        for (uint32_t i = 0; i < 256; ++i) batch_cells[i] = base + i;
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            s.write_rows(layer, batch_cells, expected.data() + (size_t(layer)*cells + base)*row_bytes, 256);
+            std::vector<uint32_t> probe;
+            if (base > 0) probe.push_back(0);
+            probe.push_back(base);
+            probe.push_back(base + 128);
+            probe.push_back(base + 255);
+            check_gather(layer, probe);
+        }
+    }
+    // Decode-like single-row writes (partial blocks).
+    unsigned char row[row_bytes];
+    for (uint32_t cell = 100; cell < 116; ++cell) {
+        fill_row(2, cell ^ 0x5a5au, row);
+        s.write_rows(2, &cell, row, 1);
+        std::memcpy(expected.data() + (size_t(2)*cells + cell)*row_bytes, row, row_bytes);
+    }
+    fill_row(0, 1000, row);
+    const uint32_t cell1000 = 1000;
+    s.write_rows(0, &cell1000, row, 1);
+    std::memcpy(expected.data() + size_t(1000)*row_bytes, row, row_bytes);
+    s.flush();
+    std::vector<unsigned char> actual(row_bytes);
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        for (uint32_t cell = 0; cell < cells; ++cell) {
+            s.read(layer, cell, actual.data());
+            const unsigned char * exp = expected.data() + (size_t(layer)*cells + cell)*row_bytes;
+            if (std::memcmp(actual.data(), exp, row_bytes) != 0) {
+                size_t bad = 0;
+                while (bad < row_bytes && actual[bad] == exp[bad]) ++bad;
+                std::fprintf(stderr, "e2e-like read mismatch split=%d layer=%u cell=%u byte=%zu got=%u exp=%u\n",
+                        split ? 1 : 0, layer, cell, bad, actual[bad], exp[bad]);
+                check(false);
+            }
+        }
+    }
+    check_gather(1, {0, 17, 1023, 2047});
+    cu(cudaFreeHost(pinned));
+    cu(cudaStreamDestroy(stream));
+    printf("split-plane e2e-like round-trip exact split=%d\n", split ? 1 : 0);
+}
+
+// Pure host check of the geometry planner (no CUDA, no store, no allocation)
+// at the REAP50 target: 10 full-attention layers x 1,048,576 cells.
+void geometry_plan_target() {
+    namespace g = qsa_host::geometry;
+    constexpr g::i64 layers = 10, cells = 1048576, hot = 1820;
+    const g::i64 all_split = g::ram_budget_all_resident(layers, cells, 16, 576, hot, true, true);
+    const g::i64 all_inter = g::ram_budget_all_resident(layers, cells, 16, 576, hot, true, false);
+    g::store_input in;
+    in.layers = layers; in.cells = cells; in.block_rows = 16; in.row_bytes = 576; in.hot_blocks = hot;
+    in.ram_budget = all_split; in.nvme_budget = g::i64(1024)*1024*1024; in.split = true;
+    const auto p = g::plan_store(in);
+    check(p.blocks == 655360 && p.ram_stride == 8192 && p.disk_stride == 8192);
+    check(p.all_ram_resident && p.ram_slots == p.blocks && p.overflow_blocks == 0);
+    check(p.scale_plane_bytes == g::i64(640)*1024*1024);     // 655,360 x 1,024 B
+    check(p.ram_history_bytes == g::i64(5)*1024*1024*1024);  // 655,360 x 8,192 B
+    check(p.ram_resident_tokens == cells);
+    // Interleaved slots need 655,360 x 4,096 B = 2.5 GiB more RAM, less the 640 MiB scale plane.
+    check(all_inter - all_split == p.blocks*4096 - p.scale_plane_bytes);
+    // One RAM slot short of all-resident: exactly one block spills to NVMe.
+    in.ram_budget = all_split - 8192 - 16;
+    const auto q = g::plan_store(in);
+    check(q.overflow_blocks == 1 && q.disk_required_bytes == 8192 && !q.all_ram_resident);
+    // NVMe budget too small for the overflow is rejected up front.
+    in.ram_budget = g::i64(1024)*1024*1024; in.nvme_budget = g::i64(1)*1024*1024;
+    bool rejected = false;
+    try { (void) g::plan_store(in); } catch (const std::invalid_argument &) { rejected = true; }
+    check(rejected);
+    // Attention chunking: fixed chunk size, chunk count grows with context.
+    check(g::plan_attn_chunks(65536, 8192).dense);
+    check(!g::plan_attn_chunks(65537, 8192).dense && g::plan_attn_chunks(65537, 8192).chunks == 9);
+    check(g::plan_attn_chunks(131072, 8192).chunks == 16);
+    check(g::plan_attn_chunks(1048576, 8192).chunks == 128);
+    check(g::qwen35_tile_rows(1048576, 8192) == 65536 && g::qwen35_tile_rows(4096, 8192) == 4096);
+    check(g::host_attn_graph_nodes(65536, 10, 2, 8192) == 0);
+    check(g::host_attn_graph_nodes(1048576, 10, 2, 8192) > g::host_attn_graph_nodes(131072, 10, 2, 8192));
+    printf("geometry plan 1M: RAM all-resident split=%.2f MiB interleaved=%.2f MiB, chunks=128, tile=65536\n",
+            g::mib(all_split), g::mib(all_inter));
+}
+
 void nvme_round_trip_and_lease() {
     constexpr uint32_t cells = 256;
     constexpr uint32_t block_rows = 4;
@@ -611,6 +818,7 @@ void lazy_history_and_invalidation() {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     round_trip(false);
     round_trip(true);
     ownership(false);
@@ -622,6 +830,11 @@ int main() {
     selector_padded_stride();
     q4_dense_layout();
     q4_compact_layout();
+    split_plane_layout();
+    split_plane_store();
+    split_plane_e2e_like(false);
+    split_plane_e2e_like(true);
+    geometry_plan_target();
     nvme_round_trip_and_lease();
     bounded_write_workspace();
     resident_round_trip();

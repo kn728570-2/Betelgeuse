@@ -13,6 +13,7 @@
 #include <map>
 
 class llama_memory_hybrid_idx_context;
+class llama_memory_hybrid_context;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
@@ -3275,6 +3276,7 @@ struct llama_model_qwen35moe : public llama_model_base {
     private:
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
+        const llama_memory_hybrid_context * mctx_hyb,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int   il);

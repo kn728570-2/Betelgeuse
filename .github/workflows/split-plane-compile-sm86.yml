@@ -1,0 +1,112 @@
+name: Split-plane compile (Windows CUDA, sm_86)
+
+# Compile only. GitHub-hosted runners have no GPU, so nothing here runs a
+# model, a needle test or the store tests: the binaries are uploaded as an
+# artifact to download onto the RTX 3060 box.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: split-plane-compile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: "13.5"
+  CUDA_ROOT: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5
+
+jobs:
+  compile:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      # The CUDA install is a set of NVIDIA redist zips; cache the expanded tree.
+      - name: Cache CUDA toolkit
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5
+          key: cuda-13.5-x64-${{ hashFiles('.github/actions/windows-setup-cuda/action.yml') }}
+
+      - name: Install CUDA 13.5 (cache miss)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "13.5"
+          cuda_arch: x64
+
+      - name: Use cached CUDA 13.5 (cache hit)
+        if: steps.cuda-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          echo "$env:CUDA_ROOT\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "CUDA_PATH=$env:CUDA_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CUDA_PATH_V13_5=$env:CUDA_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: split-plane-windows-2022-cuda-13.5-sm86
+
+      - name: Install Ninja
+        run: choco install ninja --yes
+
+      - name: Configure (sm_86 only)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DBETELGEUSE_VERSION=0.10.1 ^
+            -DGGML_CUDA=ON ^
+            -DGGML_CUDA_ARCHITECTURES=86 ^
+            -DCMAKE_CUDA_ARCHITECTURES=86 ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CCACHE=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF
+
+      - name: Compile bel-server and llama.dll
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake --build build --config Release --parallel %NUMBER_OF_PROCESSORS% --target bel-server
+
+      # Compiled and linked only, not run (needs the 3060).
+      - name: Compile QSA host store test
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          mkdir build\qsa-test
+          nvcc -std=c++17 -O3 -arch=sm_86 -Itools/qsa-host -Iggml/include -c tools/qsa-host/qsa-host-store.cu -o build/qsa-test/qsa-host-store.obj || exit /b 1
+          nvcc -std=c++17 -O3 -arch=sm_86 -Itools/qsa-host -Iggml/include -c tools/qsa-host/test-qsa-host-store.cu -o build/qsa-test/test-qsa-host-store.obj || exit /b 1
+          nvcc -arch=sm_86 build/qsa-test/qsa-host-store.obj build/qsa-test/test-qsa-host-store.obj -o build/qsa-test/test-qsa-host-store.exe || exit /b 1
+
+      - name: Collect binaries and CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          $out = "artifact"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Get-ChildItem build\bin -Include *.exe,*.dll -Recurse | Copy-Item -Destination $out
+          Copy-Item build\qsa-test\test-qsa-host-store.exe $out
+          foreach ($pattern in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
+            Get-ChildItem "$env:CUDA_ROOT\bin" -Filter $pattern -ErrorAction SilentlyContinue | Copy-Item -Destination $out
+          }
+          git rev-parse HEAD | Out-File "$out\COMMIT.txt" -Encoding ascii
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bel-server-win-x64-cuda13.5-sm86-${{ github.sha }}
+          path: artifact
+          retention-days: 30

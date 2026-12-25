@@ -19,6 +19,10 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
+#ifdef GGML_USE_CUDA
+#include "qsa-host-geometry.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -3838,6 +3842,26 @@ uint32_t llama_context::graph_max_nodes() const {
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
     }
+
+#ifdef GGML_USE_CUDA
+    // Qwen3.5-MoE host-backed KV attention above 65,536 cells is built from
+    // fixed-size KV chunks, pages(n_ctx, chunk_cells) per full-attention layer
+    // (src/models/qwen35moe.cpp). Reserve their nodes for the target context
+    // up front, so the reserve graph at n_ctx fits on the first launch.
+    if (model.arch == LLM_ARCH_QWEN35MOE && cparams.flash_attn && cparams.kv_quantized &&
+            int64_t(cparams.n_ctx_seq) > qsa_host::geometry::dense_max_cells) {
+        int64_t attn_layers = 0;
+        int64_t n_head_kv = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (model.hparams.is_recr(il)) continue;
+            ++attn_layers;
+            n_head_kv = std::max<int64_t>(n_head_kv, model.hparams.n_head_kv(il));
+        }
+        const int64_t extra = qsa_host::geometry::host_attn_graph_nodes(cparams.n_ctx_seq, attn_layers,
+                n_head_kv, qsa_host::geometry::chunk_cells_setting());
+        res += (uint32_t) std::min<int64_t>(extra, int64_t(UINT32_MAX - res));
+    }
+#endif
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {

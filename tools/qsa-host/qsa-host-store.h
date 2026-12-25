@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -35,6 +36,14 @@ struct config {
     bool gpu_resident = false; // persistent per-layer GPU history during layer-streamed prefill
     bool direct = false; // GPU owns all physical NVFP4 cells
     uint32_t direct_init_cells = 0; // initial physical cells mapped in direct mode (0 = all cells)
+    // Split NVFP4 planes (NVFP4 + NVMe only): E4M3 scales for every block stay
+    // resident in host RAM (scale_plane_bytes, counted in host_metadata_bytes
+    // and charged to history_budget); only the 8 KiB payload of each 16-row
+    // block occupies a RAM history slot (8,192 B = 2 pages instead of a
+    // 12,288 B interleaved slot) or a 4 KiB-aligned NVMe extent. Payload and
+    // scales are recombined into interleaved rows on every read, so the CUDA
+    // gather/dequantize interface and numerics are unchanged.
+    bool split_planes = false;
 };
 
 // Historical KV row formats. Both pack one cell (K+V, 2 heads x 256 dims) into
@@ -143,6 +152,52 @@ inline void dequantize_nvfp4_row_cpu(const uint8_t * in /*288*/, float * x /*512
     dequantize_nvfp4_head_cpu(in + 144, x + 256);
 }
 
+// Split-plane layout for one 576 B NVFP4 cell row. A row is four sub-rows of
+// [128 B packed E2M1 | 16 B E4M3 scales] (K head0, K head1, V head0, V head1):
+// 512 B payload + 64 B scales per row. A 16-row block therefore splits into
+// an 8,192 B payload plane record and a 1,024 B scale plane record, with no
+// requantization: the union of the two records is byte-identical to the
+// interleaved block.
+inline constexpr size_t nvfp4_subrow_payload_bytes = 128;
+inline constexpr size_t nvfp4_subrow_scale_bytes = 16;
+inline constexpr size_t nvfp4_subrows_per_row = 4;
+inline constexpr size_t nvfp4_row_payload_bytes = nvfp4_subrows_per_row*nvfp4_subrow_payload_bytes; // 512
+inline constexpr size_t nvfp4_row_scale_bytes = nvfp4_subrows_per_row*nvfp4_subrow_scale_bytes;     // 64
+inline constexpr size_t nvfp4_row_bytes = 576;
+
+// interleaved: block_rows rows of 576 B. payload receives block_rows*512 B
+// (all sub-row payloads in row/sub-row order); scales receives
+// block_rows*64 B (all E4M3 scales in the same order).
+inline void split_nvfp4_block(const unsigned char * interleaved, unsigned char * payload,
+        unsigned char * scales, size_t block_rows) {
+    for (size_t r = 0; r < block_rows; ++r) {
+        const unsigned char * row = interleaved + r*nvfp4_row_bytes;
+        for (size_t s = 0; s < nvfp4_subrows_per_row; ++s) {
+            const unsigned char * sub = row + s*(nvfp4_subrow_payload_bytes + nvfp4_subrow_scale_bytes);
+            std::memcpy(payload + (r*nvfp4_subrows_per_row + s)*nvfp4_subrow_payload_bytes, sub,
+                    nvfp4_subrow_payload_bytes);
+            std::memcpy(scales + (r*nvfp4_subrows_per_row + s)*nvfp4_subrow_scale_bytes,
+                    sub + nvfp4_subrow_payload_bytes, nvfp4_subrow_scale_bytes);
+        }
+    }
+}
+
+// Exact inverse of split_nvfp4_block.
+inline void join_nvfp4_block(const unsigned char * payload, const unsigned char * scales,
+        unsigned char * interleaved, size_t block_rows) {
+    for (size_t r = 0; r < block_rows; ++r) {
+        unsigned char * row = interleaved + r*nvfp4_row_bytes;
+        for (size_t s = 0; s < nvfp4_subrows_per_row; ++s) {
+            unsigned char * sub = row + s*(nvfp4_subrow_payload_bytes + nvfp4_subrow_scale_bytes);
+            std::memcpy(sub, payload + (r*nvfp4_subrows_per_row + s)*nvfp4_subrow_payload_bytes,
+                    nvfp4_subrow_payload_bytes);
+            std::memcpy(sub + nvfp4_subrow_payload_bytes,
+                    scales + (r*nvfp4_subrows_per_row + s)*nvfp4_subrow_scale_bytes,
+                    nvfp4_subrow_scale_bytes);
+        }
+    }
+}
+
 // Quantize 512-wide rows (2 heads x 256) to 288-byte NVFP4 rows on CUDA.
 // src_kind: 0 = F32, 1 = F16, 2 = BF16. src_stride is in bytes per row.
 void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
@@ -151,10 +206,13 @@ void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
 struct stats {
     size_t history_bytes = 0;
     size_t pinned_bytes = 0;
-    size_t host_metadata_bytes = 0;
+    size_t host_metadata_bytes = 0; // includes scale_plane_bytes when split_planes
     size_t ram_history_bytes = 0;
     size_t nvme_capacity_bytes = 0;
     size_t nvme_resident_bytes = 0;
+    size_t scale_plane_bytes = 0;    // resident RAM E4M3 scales for all blocks (split planes; subset of host_metadata_bytes)
+    size_t disk_payload_stride = 0;  // NVMe extent per block when split planes (0 = interleaved 12,288 B stride)
+    size_t ram_slot_stride = 0;      // RAM history slot per block with NVMe backing: 12,288 B interleaved, 8,192 B split
     size_t nvme_allocated_bytes = 0;
     size_t gpu_hot_bytes = 0;
     size_t gpu_work_bytes = 0;
@@ -184,6 +242,15 @@ struct stats {
     uint64_t write_ns = 0;
     uint64_t gather_ns = 0;
     uint64_t selector_ns = 0;
+    uint64_t selector_launch_ns = 0;
+    uint64_t selector_wait_ns = 0;
+    uint64_t selector_scan_ns = 0;
+    uint64_t gather_calls = 0;
+    uint64_t gather_prepare_ns = 0;
+    uint64_t gather_body_ns = 0;
+    uint64_t admit_ns = 0;
+    uint64_t block_copy_ns = 0;
+    uint64_t dequant_ns = 0;
     uint64_t copy_to_host_ns = 0;
     uint64_t lease_wait_ns = 0;
     uint64_t sync_wait_ns = 0;

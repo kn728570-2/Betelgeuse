@@ -1,4 +1,5 @@
 #include "qsa-host-store.h"
+#include "qsa-host-geometry.h"
 #include "ggml.h"
 #include "../../ggml/src/ggml-cuda/custom-dispatch.h"
 
@@ -33,6 +34,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winioctl.h>
 #include <io.h>
 #include <intrin.h>
 #include <malloc.h>
@@ -439,6 +446,17 @@ struct file_descriptor {
     void reset(int fd) { if (value >= 0) qsa_close_fd(value); value = fd; }
     ~file_descriptor() { if (value >= 0) qsa_close_fd(value); }
 };
+
+#ifdef _WIN32
+struct win_file_handle {
+    win_file_handle() = default;
+    HANDLE value = INVALID_HANDLE_VALUE;
+    void reset(HANDLE h) { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); value = h; }
+    ~win_file_handle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    win_file_handle(const win_file_handle &) = delete;
+    win_file_handle & operator=(const win_file_handle &) = delete;
+};
+#endif
 
 struct events {
     cudaStream_t stream = nullptr;
@@ -854,12 +872,25 @@ struct store::impl {
         uint32_t p1;
     };
 
+    static_assert(sizeof(block) == size_t(geometry::block_record_bytes), "geometry::block_record_bytes");
+    static_assert(sizeof(slot) == size_t(geometry::hot_slot_record_bytes), "geometry::hot_slot_record_bytes");
+    static_assert(sizeof(history_slot) == size_t(geometry::history_slot_record_bytes), "geometry::history_slot_record_bytes");
+    static_assert(sizeof(uint8_t) + sizeof(uint64_t) == size_t(geometry::cell_record_bytes), "geometry::cell_record_bytes");
+    static_assert(size_t(geometry::nvfp4_row_bytes) == nvfp4_row_bytes &&
+            size_t(geometry::nvfp4_row_payload_bytes) == nvfp4_row_payload_bytes &&
+            size_t(geometry::nvfp4_row_scale_bytes) == nvfp4_row_scale_bytes, "geometry NVFP4 row layout");
+
     config cfg;
+    geometry::store_plan geom;
     uint32_t max_write_rows = 0;
     size_t blocks_per_layer;
     size_t block_bytes;
     size_t stage_bytes;
-    size_t disk_stride = 0;
+    size_t disk_stride = 0;       // interleaved block, page-rounded: reconstruction staging (and RAM/NVMe stride when not split)
+    size_t ram_stride = 0;        // RAM history slot stride: disk_stride, or the payload plane stride when split
+    size_t payload_stride = 0;    // NVMe extent per block: disk_stride, or the payload plane stride when split
+    size_t payload_block_bytes = 0; // unpadded payload per block when split (8,192 B)
+    size_t scale_block_bytes = 0;   // unpadded scales per block when split (1,024 B)
     size_t ptr_bytes;
     size_t device_ptr_bytes;
     size_t selector_bytes;
@@ -880,10 +911,17 @@ struct store::impl {
     std::vector<unsigned char> history;
     anon_mmap history_mmap;
     std::vector<history_slot> history_slots;
-    aligned_buffer history_ram;
-    aligned_buffer io_staging;
+    std::vector<size_t> free_history_slots; // unused RAM slots (stack); avoids an O(slots) scan per new block
+    aligned_buffer history_ram;        // RAM slots; split: payload plane only (ram_stride = 8,192 B)
+    aligned_buffer io_staging;         // interleaved reconstruction buffer (both layouts)
+    aligned_buffer payload_staging;    // split: payload read target (io thread writes, owner joins after wait)
+    std::vector<unsigned char> scale_plane; // split: resident E4M3 scales for every block, by block_id,
+                                            // authoritative whether the payload is in RAM or on NVMe
     size_t last_read_block = absent;
     file_descriptor nvme_fd;
+#ifdef _WIN32
+    win_file_handle nvme_handle;
+#endif
     std::mutex io_mutex;
     std::condition_variable io_ready;
     std::deque<disk_read *> io_queue;
@@ -958,31 +996,45 @@ struct store::impl {
                 (use_nvme != (c.nvme_budget != 0)) || (use_nvme && c.uva)) {
             throw std::invalid_argument("invalid QSA host geometry");
         }
-        max_write_rows = c.write_rows ? c.write_rows : c.tile_rows;
-        blocks_per_layer = (size_t(c.cells) + c.block_rows - 1)/c.block_rows;
-        const size_t blocks = mul(blocks_per_layer, c.layers);
-        block_bytes = mul(c.block_rows, c.row_bytes);
-        disk_stride = add(block_bytes, 4095) & ~size_t(4095);
-        metrics.history_bytes = mul(block_bytes, blocks);
-        metrics.host_metadata_bytes = add(mul(blocks, sizeof(block)), add(mul(c.hot_blocks, sizeof(slot)),
-                mul(mul(c.cells, c.layers), sizeof(uint8_t) + sizeof(uint64_t))));
-        if (use_nvme) {
-            if (metrics.host_metadata_bytes >= c.history_budget) throw std::invalid_argument("QSA host metadata exceeds the RAM history budget");
-            const size_t slot_bytes = add(disk_stride, sizeof(history_slot));
-            const size_t ram_slots_count = std::min(blocks, (c.history_budget - metrics.host_metadata_bytes)/slot_bytes);
-            if (!ram_slots_count) throw std::invalid_argument("QSA RAM history budget cannot hold one block");
-            metrics.host_metadata_bytes = add(metrics.host_metadata_bytes, mul(ram_slots_count, sizeof(history_slot)));
-            metrics.ram_history_bytes = mul(ram_slots_count, disk_stride);
-            metrics.nvme_capacity_bytes = c.nvme_budget;
-            const size_t disk_required = mul(blocks - ram_slots_count, disk_stride);
-            if (disk_required > c.nvme_budget) throw std::invalid_argument("QSA NVMe budget cannot hold the historical overflow");
-            if (blocks > std::numeric_limits<int64_t>::max()/disk_stride) throw std::invalid_argument("QSA NVMe file size overflow");
-        } else {
-            metrics.ram_history_bytes = metrics.history_bytes;
-            if (add(metrics.history_bytes, metrics.host_metadata_bytes) > c.history_budget) {
-                throw std::invalid_argument("QSA host history budget exceeded");
-            }
+        if (c.split_planes && (!use_nvme || c.kv_format != KV_NVFP4 || c.row_bytes != nvfp4_row_bytes ||
+                c.block_rows != 16 || c.direct || c.uva)) {
+            throw std::invalid_argument("split NVFP4 planes require NVMe-backed NVFP4 rows of 576 B in 16-row blocks");
         }
+        max_write_rows = c.write_rows ? c.write_rows : c.tile_rows;
+        // Every size below comes from one geometry plan (qsa-host-geometry.h,
+        // address math from the TI-Nspire addrmath port), which also audits
+        // alignment, extents and the RAM budget map and fails with the exact
+        // shortfall. Split planes: RAM slots and NVMe extents both hold only
+        // the 8,192 B payload (2 pages instead of 3); the 1,024 B E4M3 scales
+        // of every block stay resident in the scale plane, charged to the
+        // same RAM budget.
+        geometry::store_input gin;
+        gin.layers = c.layers;
+        gin.cells = c.cells;
+        gin.block_rows = c.block_rows;
+        gin.row_bytes = (geometry::i64) c.row_bytes;
+        gin.hot_blocks = c.hot_blocks;
+        gin.ram_budget = (geometry::i64) std::min<size_t>(c.history_budget, size_t(std::numeric_limits<int64_t>::max()));
+        gin.nvme_budget = use_nvme ? (geometry::i64) c.nvme_budget : 0;
+        gin.split = c.split_planes;
+        geom = geometry::plan_store(gin);
+        blocks_per_layer = size_t(geom.blocks_per_layer);
+        const size_t blocks = size_t(geom.blocks);
+        block_bytes = size_t(geom.block_bytes);
+        disk_stride = size_t(geom.staging_stride);
+        ram_stride = use_nvme ? size_t(geom.ram_stride) : block_bytes;
+        payload_stride = use_nvme ? size_t(geom.disk_stride) : disk_stride;
+        if (c.split_planes) {
+            payload_block_bytes = size_t(geom.payload_block_bytes);
+            scale_block_bytes = size_t(geom.scale_block_bytes);
+            metrics.scale_plane_bytes = size_t(geom.scale_plane_bytes);
+            metrics.disk_payload_stride = payload_stride;
+        }
+        metrics.ram_slot_stride = use_nvme ? ram_stride : 0;
+        metrics.history_bytes = mul(block_bytes, blocks);
+        metrics.host_metadata_bytes = size_t(geom.host_metadata_bytes);
+        metrics.ram_history_bytes = size_t(geom.ram_history_bytes);
+        if (use_nvme) metrics.nvme_capacity_bytes = c.nvme_budget;
         if (c.direct && (c.kv_format != KV_NVFP4 || c.row_bytes != 576 || c.hot_blocks != blocks ||
                 c.block_rows != 16 || c.uva || use_nvme || (c.cells <= 32768 && c.tile_rows < c.cells))) {
             throw std::invalid_argument("invalid direct NVFP4 geometry");
@@ -1031,14 +1083,47 @@ struct store::impl {
         cell_state.resize(mul(c.cells, c.layers), 0);
         cell_hash.resize(mul(c.cells, c.layers), 0);
         if (use_nvme) {
-            const size_t count = metrics.ram_history_bytes/disk_stride;
+            const size_t count = size_t(geom.ram_slots);
             history_slots.resize(count);
+            // Free stack pops slot 0 first, the same first placement the old
+            // lowest-free-index scan produced.
+            free_history_slots.resize(count);
+            for (size_t s = 0; s < count; ++s) free_history_slots[s] = count - 1 - s;
             history_ram.allocate(metrics.ram_history_bytes);
             io_staging.allocate(disk_stride);
+            if (c.split_planes) {
+                scale_plane.assign(metrics.scale_plane_bytes, 0);
+                payload_staging.allocate(payload_stride);
+            }
 #ifdef _WIN32
-            throw std::invalid_argument("QSA NVMe overflow is not supported on Windows");
+            const size_t file_bytes = mul(blocks, payload_stride);
+            std::string dir(c.nvme_path);
+            if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir.push_back('\\');
+            HANDLE created = INVALID_HANDLE_VALUE;
+            DWORD create_error = 0;
+            for (uint32_t attempt = 0; attempt < 100; ++attempt) {
+                const std::string path = dir + "qsa-host-" + std::to_string(GetCurrentProcessId()) +
+                        "-" + std::to_string(GetTickCount64()) + "-" + std::to_string(attempt);
+                created = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS |
+                        FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+                if (created != INVALID_HANDLE_VALUE) break;
+                create_error = GetLastError();
+                if (create_error != ERROR_FILE_EXISTS) break;
+            }
+            if (created == INVALID_HANDLE_VALUE) {
+                throw std::runtime_error("QSA NVMe temporary file creation failed (Win32 error " +
+                        std::to_string(create_error) + ")");
+            }
+            nvme_handle.reset(created);
+            LARGE_INTEGER size_li;
+            size_li.QuadPart = LONGLONG(file_bytes);
+            if (!SetFilePointerEx(created, size_li, nullptr, FILE_BEGIN) || !SetEndOfFile(created)) {
+                throw std::runtime_error("QSA NVMe file sizing failed (Win32 error " +
+                        std::to_string(GetLastError()) + ")");
+            }
 #else
-            const size_t file_bytes = mul(blocks, disk_stride);
+            const size_t file_bytes = mul(blocks, payload_stride);
             const size_t path_len = std::strlen(c.nvme_path);
             std::string pattern(c.nvme_path, path_len);
             if (!pattern.empty() && pattern.back() != '/') pattern.push_back('/');
@@ -1135,7 +1220,76 @@ struct store::impl {
         metrics.history_live = true;
     }
     unsigned char * host_ptr(size_t b) { ensure_history(); return host + b*block_bytes; }
-    unsigned char * history_ptr(size_t s) { return history_ram.p + s*disk_stride; }
+    unsigned char * history_ptr(size_t s) { return history_ram.p + s*ram_stride; }
+    bool split() const { return cfg.split_planes; }
+    unsigned char * scale_ptr(size_t b) { return scale_plane.data() + b*scale_block_bytes; }
+    // Interleaved row range [offset, offset+bytes) of a block, as rows. All
+    // callers pass whole rows (block reads, row reads, dirty-row spans).
+    void rows_of(size_t offset, size_t bytes, size_t & row0, size_t & rows) const {
+        if (addrmath::aligned(geometry::i64(offset), geometry::i64(cfg.row_bytes)) != 1 ||
+                addrmath::aligned(geometry::i64(bytes), geometry::i64(cfg.row_bytes)) != 1 ||
+                addrmath::inrange(geometry::i64(offset + bytes), 0, geometry::i64(block_bytes)) != 1) {
+            throw std::logic_error("QSA split-plane access is not whole rows of one block");
+        }
+        row0 = offset/cfg.row_bytes;
+        rows = bytes/cfg.row_bytes;
+    }
+    // Split planes: interleaved rows <-> (payload slot, scale plane) of block b.
+    void join_rows(size_t b, const unsigned char * payload_block, size_t offset, size_t bytes, void * dst) {
+        size_t row0 = 0, rows = 0;
+        rows_of(offset, bytes, row0, rows);
+        join_nvfp4_block(payload_block + row0*nvfp4_row_payload_bytes, scale_ptr(b) + row0*nvfp4_row_scale_bytes,
+                static_cast<unsigned char *>(dst), rows);
+    }
+    void split_rows(size_t b, unsigned char * payload_block, size_t offset, size_t bytes, const void * src) {
+        size_t row0 = 0, rows = 0;
+        rows_of(offset, bytes, row0, rows);
+        split_nvfp4_block(static_cast<const unsigned char *>(src), payload_block + row0*nvfp4_row_payload_bytes,
+                scale_ptr(b) + row0*nvfp4_row_scale_bytes, rows);
+    }
+#ifdef _WIN32
+    // Positional I/O on the FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING handle.
+    // Buffers, byte counts and offsets are all 4 KiB-aligned by construction
+    // (aligned_buffer staging, page-rounded strides), as NO_BUFFERING requires.
+    bool win_read_at(void * dst, size_t bytes, uint64_t offset, DWORD & result_error) {
+        size_t done = 0;
+        result_error = 0;
+        while (done < bytes) {
+            const DWORD chunk = DWORD(std::min<size_t>(bytes - done, size_t(1) << 30));
+            OVERLAPPED ov = {};
+            ov.Offset = DWORD((offset + done) & 0xffffffffull);
+            ov.OffsetHigh = DWORD(((offset + done) >> 32) & 0xffffffffull);
+            DWORD got = 0;
+            BOOL ok = ReadFile(nvme_handle.value, static_cast<unsigned char *>(dst) + done, chunk, &got, &ov);
+            if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                ok = GetOverlappedResult(nvme_handle.value, &ov, &got, TRUE);
+            }
+            if (!ok) { result_error = GetLastError(); return false; }
+            if (!got) { result_error = ERROR_HANDLE_EOF; return false; }
+            done += got;
+        }
+        return true;
+    }
+    bool win_write_at(const void * src, size_t bytes, uint64_t offset, DWORD & result_error) {
+        size_t done = 0;
+        result_error = 0;
+        while (done < bytes) {
+            const DWORD chunk = DWORD(std::min<size_t>(bytes - done, size_t(1) << 30));
+            OVERLAPPED ov = {};
+            ov.Offset = DWORD((offset + done) & 0xffffffffull);
+            ov.OffsetHigh = DWORD(((offset + done) >> 32) & 0xffffffffull);
+            DWORD put = 0;
+            BOOL ok = WriteFile(nvme_handle.value, static_cast<const unsigned char *>(src) + done, chunk, &put, &ov);
+            if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                ok = GetOverlappedResult(nvme_handle.value, &ov, &put, TRUE);
+            }
+            if (!ok) { result_error = GetLastError(); return false; }
+            if (!put) { result_error = ERROR_WRITE_FAULT; return false; }
+            done += put;
+        }
+        return true;
+    }
+#endif
     size_t id(uint32_t layer, uint32_t cell) const {
         if (layer >= cfg.layers || cell >= cfg.cells) throw std::out_of_range("QSA host cell");
         return size_t(layer)*blocks_per_layer + cell/cfg.block_rows;
@@ -1156,11 +1310,21 @@ struct store::impl {
             size_t done = 0;
             int error = 0;
 #ifdef _WIN32
-            error = EINVAL;
+            {
+                DWORD win_error = 0;
+                if (win_read_at(request->dst, payload_stride,
+                        uint64_t(request->block_id)*payload_stride, win_error)) {
+                    done = payload_stride;
+                } else {
+                    error = EIO;
+                    std::fprintf(stderr, "QSA NVMe Win32 read failed: error %lu\n",
+                            (unsigned long) win_error);
+                }
+            }
 #else
-            while (done < disk_stride) {
-                const off_t offset = off_t(request->block_id*disk_stride + done);
-                const ssize_t result = pread(nvme_fd.value, request->dst + done, disk_stride - done, offset);
+            while (done < payload_stride) {
+                const off_t offset = off_t(request->block_id*payload_stride + done);
+                const ssize_t result = pread(nvme_fd.value, request->dst + done, payload_stride - done, offset);
                 if (result < 0 && errno == EINTR) continue;
                 if (result <= 0) {
                     error = result < 0 ? errno : EIO;
@@ -1193,40 +1357,85 @@ struct store::impl {
         }
         metrics.nvme_read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
-        if (request.result != int64_t(disk_stride)) {
+        if (request.result != int64_t(payload_stride)) {
             throw std::runtime_error(std::string("QSA NVMe read failed: ") + std::strerror(request.error));
         }
-        metrics.nvme_read_bytes += disk_stride;
+        metrics.nvme_read_bytes += payload_stride;
         ++metrics.nvme_read_ops;
     }
 
+    // Read one NVMe block into the interleaved staging layout the rest of the
+    // store consumes. Split planes: payload comes from NVMe, scales come from
+    // the resident scale plane for the same block_id; the recombined record
+    // is byte-identical to the interleaved block that was written.
+    void read_disk_block_interleaved(size_t b, unsigned char * dst) {
+        if (!split()) {
+            read_disk_block(b, dst);
+            return;
+        }
+        read_disk_block(b, payload_staging.p);
+        join_nvfp4_block(payload_staging.p, scale_ptr(b), dst, cfg.block_rows);
+        if (disk_stride > block_bytes) std::memset(dst + block_bytes, 0, disk_stride - block_bytes);
+    }
+
+    // src is one RAM history slot (ram_stride bytes == payload_stride bytes).
+    // Split planes: the slot already holds only the payload plane and the
+    // block's scales already live in the scale plane, so the slot goes to its
+    // NVMe extent as is, with no split pass and no bounce buffer.
     void write_disk_block(size_t b, const unsigned char * src) {
+        const unsigned char * disk_src = src;
+        const auto start = std::chrono::steady_clock::now();
 #ifdef _WIN32
-        (void) b; (void) src;
-        throw std::runtime_error("QSA NVMe overflow is not supported on Windows");
+        DWORD win_error = 0;
+        if (!win_write_at(disk_src, payload_stride, uint64_t(b)*payload_stride, win_error)) {
+            throw std::runtime_error("QSA NVMe Win32 write failed (Win32 error " +
+                    std::to_string(win_error) + ")");
+        }
 #else
         size_t done = 0;
-        const auto start = std::chrono::steady_clock::now();
-        while (done < disk_stride) {
-            const off_t offset = off_t(b*disk_stride + done);
-            const ssize_t result = pwrite(nvme_fd.value, src + done, disk_stride - done, offset);
+        while (done < payload_stride) {
+            const off_t offset = off_t(b*payload_stride + done);
+            const ssize_t result = pwrite(nvme_fd.value, disk_src + done, payload_stride - done, offset);
             if (result < 0 && errno == EINTR) continue;
             if (result <= 0) throw std::runtime_error(std::string("QSA NVMe write failed: ") + std::strerror(errno));
             done += size_t(result);
         }
+#endif
         metrics.nvme_write_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
-        metrics.nvme_write_bytes += disk_stride;
+        metrics.nvme_write_bytes += payload_stride;
         ++metrics.nvme_write_ops;
         if (last_read_block == b) last_read_block = absent;
-#endif
     }
 
     void punch_disk_block(size_t b) {
 #ifdef __linux__
-        const off_t offset = off_t(b*disk_stride);
-        if (fallocate(nvme_fd.value, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, disk_stride) != 0) {
+        const off_t offset = off_t(b*payload_stride);
+        if (fallocate(nvme_fd.value, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, payload_stride) != 0) {
             throw std::runtime_error(std::string("QSA NVMe hole punch failed: ") + std::strerror(errno));
+        }
+        if (last_read_block == b) last_read_block = absent;
+#elif defined(_WIN32)
+        FILE_ZERO_DATA_INFORMATION info = {};
+        info.FileOffset.QuadPart = LONGLONG(uint64_t(b)*payload_stride);
+        info.BeyondFinalZero.QuadPart = LONGLONG(uint64_t(b + 1)*payload_stride);
+        OVERLAPPED ov = {};
+        DWORD returned = 0;
+        BOOL ok = DeviceIoControl(nvme_handle.value, FSCTL_SET_ZERO_DATA, &info, sizeof(info),
+                nullptr, 0, &returned, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            ok = GetOverlappedResult(nvme_handle.value, &ov, &returned, TRUE);
+        }
+        if (!ok) {
+            // Filesystems without zero-data support: zero the range explicitly.
+            // Logical contents are identical; only space reclamation differs.
+            aligned_buffer zeros;
+            zeros.allocate(payload_stride);
+            DWORD win_error = 0;
+            if (!win_write_at(zeros.p, payload_stride, uint64_t(b)*payload_stride, win_error)) {
+                throw std::runtime_error("QSA NVMe hole punch failed (Win32 error " +
+                        std::to_string(win_error) + ")");
+            }
         }
         if (last_read_block == b) last_read_block = absent;
 #else
@@ -1240,11 +1449,11 @@ struct store::impl {
         if (entry.block_id == absent) return;
         auto & block = directory[entry.block_id];
         if (block.history_dirty || !block.disk_valid) {
-            if (!block.disk_valid && add(metrics.nvme_resident_bytes, disk_stride) > cfg.nvme_budget) {
+            if (!block.disk_valid && add(metrics.nvme_resident_bytes, payload_stride) > cfg.nvme_budget) {
                 throw std::runtime_error("QSA NVMe overflow budget exhausted");
             }
             write_disk_block(entry.block_id, history_ptr(s));
-            if (!block.disk_valid) metrics.nvme_resident_bytes += disk_stride;
+            if (!block.disk_valid) metrics.nvme_resident_bytes += payload_stride;
             block.disk_valid = true;
             block.history_dirty = false;
         }
@@ -1265,19 +1474,42 @@ struct store::impl {
         }
         ++metrics.ram_history_misses;
         const bool from_disk = block.disk_valid;
+        // The slot image to restore (ram_stride bytes): the interleaved block,
+        // or with split planes just its payload plane. Scales never left RAM.
+        const unsigned char * restore = nullptr;
         if (from_disk) {
-            if (last_read_block != b) {
-                read_disk_block(b, io_staging.p);
-                last_read_block = b;
+            if (split()) {
+                if (last_read_block == b) {
+                    // io_staging already holds the joined block; take its payload back out
+                    // (the scales written alongside are the scale plane's own bytes).
+                    unsigned char scales_unused[geometry::nvfp4_scale_block_bytes];
+                    split_nvfp4_block(io_staging.p, payload_staging.p, scales_unused, cfg.block_rows);
+                } else {
+                    read_disk_block(b, payload_staging.p);
+                }
+                restore = payload_staging.p;
+            } else {
+                if (last_read_block != b) {
+                    read_disk_block_interleaved(b, io_staging.p);
+                    last_read_block = b;
+                }
+                restore = io_staging.p;
             }
             punch_disk_block(b);
             block.disk_valid = false;
-            metrics.nvme_resident_bytes -= disk_stride;
+            metrics.nvme_resident_bytes -= payload_stride;
         }
         size_t victim = absent;
-        for (size_t s = 0; s < history_slots.size(); ++s) {
+        while (!free_history_slots.empty()) {
+            const size_t s = free_history_slots.back();
+            free_history_slots.pop_back();
             if (history_slots[s].block_id == absent) { victim = s; break; }
-            if (victim == absent || history_slots[s].last_use < history_slots[victim].last_use) victim = s;
+        }
+        if (victim == absent) {
+            // RAM full: least recently used slot (linear scan, only on overflow).
+            for (size_t s = 0; s < history_slots.size(); ++s) {
+                if (victim == absent || history_slots[s].last_use < history_slots[victim].last_use) victim = s;
+            }
         }
         if (victim == absent) throw std::logic_error("QSA RAM history has no evictable block");
         evict_history_slot(victim);
@@ -1285,10 +1517,12 @@ struct store::impl {
         entry.block_id = b;
         entry.last_use = ++epoch;
         block.history_slot = victim;
-        if (from_disk) {
-            std::memcpy(history_ptr(victim), io_staging.p, disk_stride);
+        if (restore) {
+            std::memcpy(history_ptr(victim), restore, ram_stride);
         } else {
-            std::memset(history_ptr(victim), 0, disk_stride);
+            // A block that was never written reads as zeros, scales included.
+            std::memset(history_ptr(victim), 0, ram_stride);
+            if (split()) std::memset(scale_ptr(b), 0, scale_block_bytes);
         }
         return victim;
     }
@@ -1299,11 +1533,15 @@ struct store::impl {
             if (block.history_slot != absent && history_slots[block.history_slot].block_id == b) {
                 history_slots[block.history_slot].last_use = ++epoch;
                 ++metrics.ram_history_hits;
-                std::memcpy(dst, history_ptr(block.history_slot) + offset, bytes);
+                if (split()) {
+                    join_rows(b, history_ptr(block.history_slot), offset, bytes, dst);
+                } else {
+                    std::memcpy(dst, history_ptr(block.history_slot) + offset, bytes);
+                }
             } else if (block.disk_valid) {
                 ++metrics.ram_history_misses;
                 if (last_read_block != b) {
-                    read_disk_block(b, io_staging.p);
+                    read_disk_block_interleaved(b, io_staging.p);
                     last_read_block = b;
                 }
                 std::memcpy(dst, io_staging.p + offset, bytes);
@@ -1323,9 +1561,13 @@ struct store::impl {
             if (block.disk_valid) {
                 punch_disk_block(b);
                 block.disk_valid = false;
-                metrics.nvme_resident_bytes -= disk_stride;
+                metrics.nvme_resident_bytes -= payload_stride;
             }
-            std::memcpy(history_ptr(s) + offset, src, bytes);
+            if (split()) {
+                split_rows(b, history_ptr(s), offset, bytes, src);
+            } else {
+                std::memcpy(history_ptr(s) + offset, src, bytes);
+            }
             block.history_dirty = true;
         } else {
             std::memcpy(host_ptr(b) + offset, src, bytes);
@@ -1510,11 +1752,14 @@ void store::tile::copy_nvfp4_f16_compact(void * dst, size_t rows, uint32_t cap, 
     if (!pool || !dst || !rows || rows > pool->cfg.tile_rows || rows > cap || pool->cfg.row_bytes != 576) {
         throw std::invalid_argument("invalid QSA compact NVFP4 tile copy");
     }
+    const auto start = std::chrono::steady_clock::now();
     const auto * packed = static_cast<const uint8_t *>(data(stream));
     cu(cudaMemsetAsync(dst, 0, size_t(cap)*2048, stream));
     dequantize_nvfp4_cells<<<(uint32_t) rows*2, 256, 0, stream>>>(packed,
             static_cast<uint16_t *>(dst), (uint32_t) rows, cap, nullptr);
     cu(cudaGetLastError());
+    pool->metrics.dequant_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
 }
 
 void store::tile::copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_t rows,
@@ -1854,10 +2099,13 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
         ++p.directory[b].generation;
         if (p.cfg.nvme_path && *p.cfg.nvme_path) {
             auto & block = p.directory[b];
-            if (block.history_slot != impl::absent) p.history_slots[block.history_slot] = {};
+            if (block.history_slot != impl::absent && p.history_slots[block.history_slot].block_id == b) {
+                p.history_slots[block.history_slot] = {};
+                p.free_history_slots.push_back(block.history_slot);
+            }
             if (block.disk_valid) {
                 p.punch_disk_block(b);
-                p.metrics.nvme_resident_bytes -= p.disk_stride;
+                p.metrics.nvme_resident_bytes -= p.payload_stride;
             }
             block.history_slot = impl::absent;
             block.history_dirty = false;
@@ -1867,12 +2115,16 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
     const auto * data = static_cast<const unsigned char *>(rows);
     if (p.cfg.nvme_path && *p.cfg.nvme_path) {
         for (size_t b = first; b < first + p.blocks_per_layer; ++b) {
-            const size_t s = p.history_slot_for(b);
-            std::memset(p.history_ptr(s), 0, p.disk_stride);
+            const size_t s = p.history_slot_for(b); // fresh: slot (and split scales) zeroed
             const uint32_t first_cell = (b - first)*p.cfg.block_rows;
             const uint32_t count = std::min<uint32_t>(p.cfg.block_rows, p.cfg.cells - first_cell);
-            std::memcpy(p.history_ptr(s), data + size_t(first_cell)*p.cfg.row_bytes,
-                    size_t(count)*p.cfg.row_bytes);
+            if (p.split()) {
+                p.split_rows(b, p.history_ptr(s), 0, size_t(count)*p.cfg.row_bytes,
+                        data + size_t(first_cell)*p.cfg.row_bytes);
+            } else {
+                std::memcpy(p.history_ptr(s), data + size_t(first_cell)*p.cfg.row_bytes,
+                        size_t(count)*p.cfg.row_bytes);
+            }
             p.directory[b].history_dirty = true;
         }
     } else {
@@ -2233,7 +2485,11 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
             std::adjacent_find(sorted_cells.begin(), sorted_cells.end()) != sorted_cells.end()) {
         throw std::invalid_argument("invalid QSA host gather cells");
     }
+    const auto gather_start = std::chrono::steady_clock::now();
+    p.metrics.gather_calls += 1;
     p.prepare();
+    const auto gather_body_start = std::chrono::steady_clock::now();
+    p.metrics.gather_prepare_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(gather_body_start - gather_start).count();
     p.record('G', layer, sorted_cells.data(), sorted_cells.size());
     auto * staged = static_cast<unsigned char *>(p.stage.p);
     auto * dev_staged = static_cast<unsigned char *>(p.device_stage.p);
@@ -2257,8 +2513,12 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
             } else {
                 ++p.metrics.block_misses;
                 if (end - i >= p.cfg.admit_rows && p.cfg.admit_rows) {
+                    const auto admit_t0 = std::chrono::steady_clock::now();
                     s = p.admit(b);
+                    p.metrics.admit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - admit_t0).count();
                     if (s != impl::absent) {
+                        const auto copy_t0 = std::chrono::steady_clock::now();
                         if (p.cfg.uva) {
                             cu(cudaMemcpyAsync(p.slot_ptr(s), p.host_ptr(b), p.block_bytes, cudaMemcpyHostToDevice, p.sync.stream));
                         } else {
@@ -2266,6 +2526,8 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
                             cu(cudaMemcpyAsync(p.slot_ptr(s), staged + staged_bytes, p.block_bytes, cudaMemcpyHostToDevice, p.sync.stream));
                             staged_bytes += p.block_bytes;
                         }
+                        p.metrics.block_copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - copy_t0).count();
                         p.metrics.h2d_bytes += p.block_bytes;
                         p.metrics.h2d_gather_block_bytes += p.block_bytes;
                     }
@@ -2296,6 +2558,8 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
             static_cast<unsigned char *>(p.packed.p), p.cfg.row_bytes, sorted_cells.size());
         cu(cudaGetLastError());
         cu(cudaEventRecord(p.sync.ready, p.sync.stream));
+        p.metrics.gather_body_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - gather_body_start).count();
         p.live = true;
         return tile(pool);
     } catch (...) {
@@ -2367,15 +2631,19 @@ void store::select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t
     if (bytes > p.selector_bytes || bytes > p.device_ptr_bytes) throw std::invalid_argument("QSA selector bitmap exceeds workspace");
     auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
     auto * invalid = bitmap + words;
+    const auto t_launch0 = std::chrono::steady_clock::now();
     cu(cudaMemsetAsync(bitmap, 0, bytes, stream));
     mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, count, cells);
     cu(cudaGetLastError());
     const auto start = std::chrono::steady_clock::now();
+    p.metrics.selector_launch_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(start - t_launch0).count();
     cu(cudaMemcpyAsync(p.ptrs.p, bitmap, bytes, cudaMemcpyDeviceToHost, stream));
     p.sync_stream(stream);
+    const auto t_wait = std::chrono::steady_clock::now();
+    p.metrics.selector_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_wait - start).count();
     p.metrics.d2h_selector_bytes += bytes;
     p.metrics.selector_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - start).count();
+            t_wait - start).count();
     const auto * host_words = static_cast<const uint32_t *>(p.ptrs.p);
     if (host_words[words]) throw std::out_of_range("QSA selector cell exceeds active context");
     selected.clear();
@@ -2393,6 +2661,8 @@ void store::select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t
         selected.push_back(cell++);
     }
     if (selected.size() > p.cfg.tile_rows) throw std::invalid_argument("QSA selector union exceeds tile workspace");
+    p.metrics.selector_scan_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_wait).count();
 }
 
 void store::clear_q4_cuda(void * dst, uint32_t active_cells, uint32_t cap, cudaStream_t stream) {

@@ -1047,7 +1047,7 @@ static int32_t qwen4_host_op_param(const ggml_tensor * tensor, uint32_t index) {
     return value;
 }
 
-static void qwen4_host_store(ggml_tensor * dst, int, int, void * userdata) {
+void qwen4_host_store(ggml_tensor * dst, int, int, void * userdata) {
     const auto * k = dst->src[0];
     const auto * v = dst->src[1];
     const auto * k_idx = dst->src[2];
@@ -1070,6 +1070,63 @@ static void qwen4_host_store(ggml_tensor * dst, int, int, void * userdata) {
         std::memcpy(rows.data() + row*row_bytes, static_cast<const char *>(k->data) + row*k->nb[1], k_bytes);
         std::memcpy(rows.data() + row*row_bytes + k_bytes, static_cast<const char *>(v->data) + row*v->nb[1], v_bytes);
     }
+    const uint32_t prof_layer = qwen4_host_op_param(dst, 0);
+    static const bool host_prof = [] {
+        const char * e = std::getenv("BEL_HOST_PROFILE");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    static bool prof_have_prev = false;
+    static std::chrono::steady_clock::time_point prof_prev_t;
+    static qsa_host::stats prof_prev{};
+    if (host_prof && prof_layer == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (prof_have_prev) {
+            const auto cur = store->statistics();
+            auto ms = [](uint64_t a, uint64_t b) { return (double) (a - b) / 1e6; };
+            const double wall_ms = std::chrono::duration_cast<std::chrono::nanoseconds>(now - prof_prev_t).count() / 1e6;
+            const double gather_ms = ms(cur.gather_ns, prof_prev.gather_ns);
+            const double sel_launch_ms = ms(cur.selector_launch_ns, prof_prev.selector_launch_ns);
+            const double sel_wait_ms = ms(cur.selector_wait_ns, prof_prev.selector_wait_ns);
+            const double sel_scan_ms = ms(cur.selector_scan_ns, prof_prev.selector_scan_ns);
+            const double prep_ms = ms(cur.gather_prepare_ns, prof_prev.gather_prepare_ns);
+            const double body_ms = ms(cur.gather_body_ns, prof_prev.gather_body_ns);
+            const double admit_ms = ms(cur.admit_ns, prof_prev.admit_ns);
+            const double bcopy_ms = ms(cur.block_copy_ns, prof_prev.block_copy_ns);
+            const double dequant_ms = ms(cur.dequant_ns, prof_prev.dequant_ns);
+            const double sync_ms = ms(cur.sync_wait_ns, prof_prev.sync_wait_ns);
+            const double lease_ms = ms(cur.lease_wait_ns, prof_prev.lease_wait_ns);
+            const double write_ms = ms(cur.write_ns, prof_prev.write_ns);
+            const uint64_t calls = cur.gather_calls - prof_prev.gather_calls;
+            const uint64_t blocks = (cur.h2d_gather_block_bytes - prof_prev.h2d_gather_block_bytes) / 9216;
+            const uint64_t hits = cur.block_hits - prof_prev.block_hits;
+            const uint64_t misses = cur.block_misses - prof_prev.block_misses;
+            const uint64_t evict = cur.evictions - prof_prev.evictions;
+            const uint64_t dirty = cur.dirty_evictions - prof_prev.dirty_evictions;
+            const double gather_d2h_kib = (cur.d2h_selector_bytes - prof_prev.d2h_selector_bytes) / 1024.0;
+            const uint64_t h2d_rows = cur.h2d_gather_row_bytes - prof_prev.h2d_gather_row_bytes;
+            fprintf(stderr,
+                    "BEL_HOST_PROF wall_ms=%.3f gather_ms=%.3f calls=%llu selector_ms=%.3f "
+                    "(launch=%.3f wait=%.3f scan=%.3f) prepare_ms=%.3f body_ms=%.3f admit_ms=%.3f "
+                    "blockcopy_ms=%.3f dequant_ms=%.3f sync_wait_ms=%.3f lease_wait_ms=%.3f "
+                    "write_ms=%.3f other_ms=%.3f\n",
+                    wall_ms, gather_ms, (unsigned long long) calls,
+                    sel_launch_ms + sel_wait_ms + sel_scan_ms,
+                    sel_launch_ms, sel_wait_ms, sel_scan_ms,
+                    prep_ms, body_ms, admit_ms, bcopy_ms, dequant_ms,
+                    sync_ms, lease_ms, write_ms, wall_ms - gather_ms - write_ms);
+            fprintf(stderr,
+                    "BEL_HOST_PROF2 blocks=%llu hits=%llu misses=%llu evict=%llu dirty=%llu "
+                    "h2d_gather_MiB=%.3f cold_rows=%llu sel_d2h_KiB=%.1f\n",
+                    (unsigned long long) blocks, (unsigned long long) hits, (unsigned long long) misses,
+                    (unsigned long long) evict, (unsigned long long) dirty,
+                    blocks * 9216.0 / (1024.0 * 1024.0),
+                    (unsigned long long) h2d_rows, gather_d2h_kib);
+            fflush(stderr);
+        }
+        prof_prev_t = now;
+        prof_prev = store->statistics();
+        prof_have_prev = true;
+    }
     store->write_rows(qwen4_host_op_param(dst, 0), cells.data(), rows.data(), cells.size());
     *static_cast<int32_t *>(dst->data) = 0;
 }
@@ -1086,7 +1143,7 @@ static float qwen4_host_load_f32(const ggml_tensor * tensor, int64_t row, int64_
 
 // CPU fallback: pack fresh K/V rows as NVFP4 into a Q4_0-typed scratch tensor.
 // The store then copies those bytes unchanged, exactly as for cast Q4_0 rows.
-static void qwen4_host_quantize(ggml_tensor * dst, int ith, int, void *) {
+void qwen4_host_quantize(ggml_tensor * dst, int ith, int, void *) {
     if (ith != 0) return;
     const auto * src = dst->src[0];
     GGML_ASSERT(src->ne[0] == 512 && dst->ne[0] == 512 && src->ne[1] == dst->ne[1] &&
@@ -1099,7 +1156,7 @@ static void qwen4_host_quantize(ggml_tensor * dst, int ith, int, void *) {
     }
 }
 
-static void qwen4_host_quantize_cuda(ggml_tensor * dst, void * stream_ptr, void *) {
+void qwen4_host_quantize_cuda(ggml_tensor * dst, void * stream_ptr, void *) {
     const auto * src = dst->src[0];
     GGML_ASSERT(src->ne[0] == 512 && dst->ne[0] == 512 && src->ne[1] == dst->ne[1] &&
             src->nb[0] == ggml_type_size(src->type));
@@ -1127,7 +1184,7 @@ static void qwen4_direct_append_cuda(ggml_tensor * dst, void * stream_ptr, void 
             static_cast<const int64_t *>(vi->data), k->ne[1], reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
-static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
+void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
     const auto * ids = dst->src[0];
     auto * store = static_cast<qsa_host::store *>(userdata);
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
@@ -1199,7 +1256,7 @@ static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * 
             std::chrono::steady_clock::now() - start).count());
 }
 
-static void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
+void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
     const auto * ids = dst->src[0];
     auto * store = static_cast<qsa_host::store *>(userdata);
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));

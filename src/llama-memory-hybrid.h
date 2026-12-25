@@ -146,7 +146,14 @@ public:
     const llama_kv_cache_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    // Host-backed attention (qsa_host::store), mirroring llama_memory_hybrid_idx_context.
+    qsa_host::store * get_host_store() const;
+    uint32_t get_host_store_layer(int32_t il) const;
+    bool has_host_attn() const { return mem && mem->get_host_store() != nullptr; }
+
 private:
+    llama_memory_hybrid * mem = nullptr;
+
     // the index of the next ubatch to process
     size_t i_next = 0;
 

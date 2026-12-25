@@ -1,5 +1,22 @@
 #include "models.h"
+#include "llama-impl.h"
+#include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
+
+#ifdef GGML_USE_CUDA
+#include "qsa-host-store.h"
+#include "qsa-host-geometry.h"
+#include "../../ggml/src/ggml-cuda/custom-dispatch.h"
+
+// Host-store custom ops shared with the Qwen4 QSA graph (defined in
+// qwen4exp.cpp): quantize fresh rows to NVFP4 scratch, store them through
+// qsa_host::store, and gather compact NVFP4 rows back as F16 tiles.
+void qwen4_host_store(ggml_tensor * dst, int ith, int nth, void * userdata);
+void qwen4_host_quantize(ggml_tensor * dst, int ith, int nth, void * userdata);
+void qwen4_host_quantize_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata);
+void qwen4_host_gather(ggml_tensor * dst, int ith, int nth, void * userdata);
+void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata);
+#endif
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
@@ -188,7 +205,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+            cur = build_layer_attn(inp->get_attn(), inp->mctx, cur, inp_pos, il);
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
@@ -271,10 +288,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_norm_gated(
 }
 
 ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
-        llm_graph_input_attn_kv * inp,
-        ggml_tensor *             cur,
-        ggml_tensor *             inp_pos,
-        int                       il) {
+        llm_graph_input_attn_kv *             inp,
+        const llama_memory_hybrid_context *   mctx_hyb,
+        ggml_tensor *                         cur,
+        ggml_tensor *                         inp_pos,
+        int                                   il) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -324,9 +342,226 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    cur = build_attn(inp,
-                nullptr, nullptr,
-                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+#ifdef GGML_USE_CUDA
+    if (mctx_hyb && mctx_hyb->has_host_attn()) {
+        // Host-backed dense attention over qsa_host::store, reusing the Qwen4
+        // host-store custom ops. Fresh rows are quantized to NVFP4 and stored;
+        // history is gathered back in KV chunks (compact NVFP4 -> F16 tiles)
+        // and combined with an online-softmax merge, so workspace stays
+        // bounded independently of n_kv. Single sequence only (the store has
+        // no sequence dimension, same assumption as the Qwen4 host path).
+        auto * store = mctx_hyb->get_host_store();
+        GGML_ASSERT(store != nullptr && store->kv_format() == qsa_host::KV_NVFP4);
+        GGML_ASSERT(ubatch.n_seqs == 1 && "Qwen3.5-MoE host-backed KV supports one sequence");
+        const uint32_t store_layer = mctx_hyb->get_host_store_layer(il);
+        const int64_t n_kv = inp->mctx->get_n_kv();
+        GGML_ASSERT(n_kv >= n_tokens);
+
+        if (inp->self_k_rot[il]) {
+            Qcur = llama_mul_mat_hadamard(ctx0, Qcur, inp->self_k_rot[il]);
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+        }
+        if (inp->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+        }
+
+        store->set_cuda_quantize_callback(qwen4_host_quantize_cuda);
+        store->set_cuda_gather_callback(qwen4_host_gather_cuda);
+
+        ggml_tensor * k_view = ggml_view_2d(ctx0, Kcur, n_embd_head*n_head_kv, n_tokens, Kcur->nb[2], 0);
+        ggml_tensor * v_view = ggml_view_2d(ctx0, Vcur, n_embd_head*n_head_kv, n_tokens, Vcur->nb[2], 0);
+        ggml_tensor * k_in[] = {k_view};
+        ggml_tensor * v_in[] = {v_view};
+        ggml_tensor * kk = ggml_custom_4d(ctx0, GGML_TYPE_Q4_0, n_embd_head*n_head_kv, n_tokens, 1, 1, k_in, 1, qwen4_host_quantize, 1, store);
+        ggml_tensor * vv = ggml_custom_4d(ctx0, GGML_TYPE_Q4_0, n_embd_head*n_head_kv, n_tokens, 1, 1, v_in, 1, qwen4_host_quantize, 1, store);
+        ggml_cuda_custom_dispatch::set(kk, store->cuda_quantize_dispatch());
+        ggml_cuda_custom_dispatch::set(vv, store->cuda_quantize_dispatch());
+        cb(kk, "qwen35_host_quant", il);
+        cb(vv, "qwen35_host_quant", il);
+
+        ggml_tensor * writes[] = {kk, vv, inp->get_k_idxs(), inp->get_v_idxs()};
+        ggml_tensor * stored = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, writes, 4, qwen4_host_store, 1, store);
+        stored->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+        cb(stored, "qwen35_host_stored", il);
+        ggml_build_forward_expand(gf, stored);
+
+        const int64_t W = n_tokens;
+        const int64_t D = n_embd_head;
+        const int64_t GQA = n_head/n_head_kv;
+        const size_t row_bytes = size_t(D)*sizeof(ggml_fp16_t);
+
+        auto fill3 = [&](float v, int64_t a, int64_t b, int64_t c) {
+            return ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, a, b, c), v);
+        };
+        // Elementwise maximum via (a+b+|a-b|)/2; all values here are finite
+        // (masked scores use -1e9, never -inf).
+        auto pair_max = [&](ggml_tensor * a, ggml_tensor * b) {
+            return ggml_scale(ctx0, ggml_add(ctx0, ggml_add(ctx0, a, b),
+                    ggml_abs(ctx0, ggml_sub(ctx0, a, b))), 0.5f);
+        };
+
+        // Causal mask in position coordinates. inp_pos is section-major
+        // ([p,p,p,0] planes under IMRoPE for text tokens), so plane 0 is the
+        // token position; store rows are cells allocated sequentially for
+        // this single sequence, so row index == position here.
+        ggml_tensor * qpos3 = ggml_reshape_3d(ctx0,
+                ggml_cast(ctx0, ggml_view_1d(ctx0, inp_pos, W, 0), GGML_TYPE_F32), 1, 1, W);
+
+        if (n_kv <= qsa_host::geometry::dense_max_cells) {
+            // Single-gather flash-attention path (upstream build_attn_mha over
+            // compact NVFP4 F16 tiles, as in the Qwen4 dense branch). Kept for
+            // n_kv up to 65536; the chunked manual path below remains for
+            // larger contexts.
+            const int64_t cap = GGML_PAD(n_kv, 256);
+            ggml_tensor * ids_col = ggml_cast(ctx0,
+                    ggml_arange(ctx0, 0.0f, (float) n_kv, 1.0f), GGML_TYPE_I32);
+            ggml_tensor * ids = ggml_repeat_4d(ctx0, ids_col, n_kv, W, 1, 1);
+            ggml_tensor * kv_in[] = {ids, stored};
+            ggml_tensor * kv = ggml_custom_4d(ctx0, GGML_TYPE_F16, D, 2, cap, 2,
+                    kv_in, 2, qwen4_host_gather, 1, store);
+            kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) n_kv;
+            kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // compact NVFP4 F16
+            ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
+            cb(kv, "qwen35_host_kv_f16", il);
+
+            ggml_tensor * kt = ggml_view_3d(ctx0, kv, D, 2, cap, row_bytes, 2*row_bytes, 0);
+            ggml_tensor * vt = ggml_view_3d(ctx0, kv, D, 2, cap, row_bytes, 2*row_bytes, cap*2*row_bytes);
+
+            ggml_tensor * cells3 = ggml_reshape_3d(ctx0,
+                    ggml_arange(ctx0, 0.0f, (float) cap, 1.0f), cap, 1, 1);
+            ggml_tensor * q_full = ggml_repeat_4d(ctx0, qpos3, cap, 1, W, 1);
+            ggml_tensor * allowed = ggml_step(ctx0,
+                    ggml_add(ctx0, ggml_sub(ctx0, q_full, cells3), fill3(0.5f, 1, 1, 1)));
+            ggml_tensor * mask3 = ggml_scale(ctx0,
+                    ggml_sub(ctx0, allowed, fill3(1.0f, 1, 1, 1)), 1e9f); // [cap,1,W] {0,-1e9}
+            ggml_tensor * mask = ggml_cast(ctx0,
+                    ggml_reshape_4d(ctx0, mask3, cap, W, 1, 1), GGML_TYPE_F16);
+            cb(mask, "qwen35_host_mask", il);
+
+            cur = build_attn_mha(Qcur, kt, vt, mask, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    n_kv, kq_scale, il);
+            cb(cur, "qwen35_host_attn_out", il);
+        } else {
+        // Fixed chunk size (qsa_host::geometry, BEL_QSA_CHUNK_CELLS, default
+        // 8,192 cells = the chunk the working 131,072-token launch used): the
+        // per-chunk workspace, and so the compute buffer, no longer grows with
+        // the context. A longer context adds chunks instead, and
+        // llama_context::graph_max_nodes reserves their nodes for n_ctx, so
+        // the target context can be launched directly. The chunk count was
+        // previously capped at 16 with chunk_cells = n_ctx/16, which made the
+        // tiles 8x larger at 1M tokens than at 131,072.
+        const auto chunk_plan = qsa_host::geometry::plan_attn_chunks(n_kv,
+                qsa_host::geometry::chunk_cells_setting());
+        const int64_t chunk_cells = chunk_plan.chunk_cells;
+        int64_t chunks_built = 0;
+
+        ggml_tensor * half_fill = fill3(0.5f, 1, 1, 1);
+        ggml_tensor * one_fill  = fill3(1.0f, 1, 1, 1);
+        std::vector<ggml_tensor *> head_outs;
+        std::vector<ggml_tensor *> q_h(n_head_kv);
+        std::vector<ggml_tensor *> numer(n_head_kv);
+        std::vector<ggml_tensor *> run_m(n_head_kv);
+        std::vector<ggml_tensor *> run_l(n_head_kv);
+        for (int64_t hk = 0; hk < n_head_kv; ++hk) {
+            q_h[hk] = ggml_view_3d(ctx0, Qcur, D, GQA, W,
+                    Qcur->nb[1], Qcur->nb[2], size_t(hk*GQA)*Qcur->nb[1]);
+            numer[hk] = fill3(0.0f, D, GQA, W);
+            run_m[hk] = fill3(-1e9f, 1, GQA, W);
+            run_l[hk] = fill3(0.0f, 1, GQA, W);
+        }
+
+        // Chain the chunk graph order with a zero-valued scalar dependency so
+        // the allocator frees each chunk's shared KV tile and mask right after
+        // both heads use it, and does not keep every chunk alive at once.
+        ggml_tensor * barrier = nullptr;
+
+        for (int64_t start = 0; start < n_kv; start += chunk_cells) {
+            const int64_t len = std::min(chunk_cells, n_kv - start);
+            const int64_t cap = GGML_PAD(len, 256);
+            ++chunks_built;
+
+            // All query columns share the same compact KV tile; the causal
+            // mask below applies per query token. Width 1 keeps the gather
+            // selector small (union is simply the chunk's cells).
+            ggml_tensor * ids = ggml_cast(ctx0,
+                    ggml_arange(ctx0, (float) start, (float) (start + len), 1.0f), GGML_TYPE_I32);
+            ggml_tensor * kv_in[] = {ids, stored, barrier};
+            ggml_tensor * kv = ggml_custom_4d(ctx0, GGML_TYPE_F16, D, 2, cap, 2,
+                    kv_in, barrier ? 3 : 2, qwen4_host_gather, 1, store);
+            kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) n_kv;
+            kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // compact NVFP4 F16
+            ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
+            cb(kv, "qwen35_host_kv_f16", il);
+
+            ggml_tensor * cells3 = ggml_reshape_3d(ctx0,
+                    ggml_arange(ctx0, (float) start, (float) (start + cap), 1.0f), cap, 1, 1);
+            ggml_tensor * q_full = ggml_repeat_4d(ctx0, qpos3, cap, 1, W, 1);
+            ggml_tensor * allowed = ggml_step(ctx0,
+                    ggml_add(ctx0, ggml_sub(ctx0, q_full, cells3), half_fill));
+            ggml_tensor * mask_add = ggml_scale(ctx0,
+                    ggml_sub(ctx0, allowed, one_fill), 1e9f);
+            // masked scores become exactly -1e9 (raw score removed), so a
+            // fully-masked chunk contributes exp(-1e9 - m_new) == 0
+
+            for (int64_t hk = 0; hk < n_head_kv; ++hk) {
+                ggml_tensor * k_h = ggml_cont(ctx0, ggml_cast(ctx0,
+                        ggml_view_2d(ctx0, kv, D, cap, 2*row_bytes, size_t(hk)*row_bytes), GGML_TYPE_F32));
+                ggml_tensor * v_h = ggml_cont(ctx0, ggml_cast(ctx0,
+                        ggml_view_2d(ctx0, kv, D, cap, 2*row_bytes, cap*2*row_bytes + size_t(hk)*row_bytes), GGML_TYPE_F32));
+
+                ggml_tensor * scores = ggml_mul_mat(ctx0, k_h, q_h[hk]); // [cap, GQA, W]
+                scores = ggml_scale(ctx0, scores, kq_scale);
+                scores = ggml_add(ctx0, ggml_mul(ctx0, scores, allowed), mask_add);
+
+                // chunk max over the cell dim in one pooling node
+                ggml_tensor * m_chunk = ggml_pool_2d(ctx0, scores, GGML_OP_POOL_MAX,
+                        (int) cap, 1, 1, 1, 0.0f, 0.0f); // [1,GQA,W]
+
+                ggml_tensor * m_new = pair_max(run_m[hk], m_chunk);
+                ggml_tensor * exp_old = ggml_exp(ctx0, ggml_sub(ctx0, run_m[hk], m_new));
+                ggml_tensor * probs = ggml_exp(ctx0, ggml_sub(ctx0, scores, m_new));
+
+                run_l[hk] = ggml_add(ctx0, ggml_mul(ctx0, run_l[hk], exp_old), ggml_sum_rows(ctx0, probs));
+                ggml_tensor * v_t = ggml_cont(ctx0, ggml_transpose(ctx0, v_h)); // [cap,D], as in build_attn_mha
+                numer[hk] = ggml_add(ctx0, ggml_mul(ctx0, numer[hk], exp_old), ggml_mul_mat(ctx0, v_t, probs));
+                run_m[hk] = m_new;
+            }
+
+            ggml_tensor * dep = ggml_sum(ctx0, numer[0]);
+            for (int64_t hk = 1; hk < n_head_kv; ++hk) {
+                dep = ggml_add(ctx0, dep, ggml_sum(ctx0, numer[hk]));
+            }
+            for (int64_t hk = 0; hk < n_head_kv; ++hk) {
+                dep = ggml_add(ctx0, dep, ggml_sum(ctx0, run_m[hk]));
+                dep = ggml_add(ctx0, dep, ggml_sum(ctx0, run_l[hk]));
+            }
+            barrier = ggml_scale(ctx0, dep, 0.0f);
+        }
+        GGML_ASSERT(chunks_built == chunk_plan.chunks && "chunk loop disagrees with the geometry plan");
+        for (int64_t hk = 0; hk < n_head_kv; ++hk) {
+            head_outs.push_back(ggml_div(ctx0, numer[hk], run_l[hk]));
+        }
+
+        ggml_tensor * merged = head_outs.front();
+        for (size_t i = 1; i < head_outs.size(); ++i) merged = ggml_concat(ctx0, merged, head_outs[i], 1);
+        cur = ggml_reshape_2d(ctx0, merged, D*n_head, W);
+        cb(cur, "qwen35_host_attn_out", il);
+        }
+        // Inverse V rotation (mirrors generic build_attn): V was rotated
+        // before quantization, so the attention output must be rotated back.
+        if (inp->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+            cb(cur, "qwen35_host_attn_rotinv", il);
+        }
+    } else
+#endif
+    {
+        cur = build_attn(inp,
+                    nullptr, nullptr,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    }
     cb(cur, "attn_pregate", il);
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
