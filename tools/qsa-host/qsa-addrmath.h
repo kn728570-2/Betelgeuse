@@ -96,7 +96,7 @@ constexpr i64 aligndown(i64 a, i64 n) {
 constexpr i64 rend(i64 a, i64 n) {
     if (a < 0 || n <= 0) return -1;
     if (a > detail::i64_max - (n - 1)) return -1; // not representable
-    return a + n - 1;
+    return a + (n - 1); // never forms a + n, which overflows at rend(INT64_MAX, 1)
 }
 
 // LibPub pages(n,p): page count rounded up; -1 invalid
@@ -121,13 +121,25 @@ constexpr int fits(i64 a, i64 n, i64 w) {
 }
 
 // LibPub astep(x,n) = n*ceiling(x/n) (alignment staircase; unguarded in TI)
+// n > 0: the smallest multiple of n that is >= x; n < 0: the largest multiple
+// of |n| that is <= x (that is what n*ceiling(x/n) is for a negative n, and
+// what the Python reference port computes). Worked from x % m with no x/n, so
+// INT64_MIN and n = -1 cannot overflow; an unrepresentable result is -1.
 constexpr i64 astep(i64 x, i64 n) {
     if (n == 0) return -1;
-    // ceiling for any sign, matching the Python reference port
-    const i64 q = x/n;
-    const i64 c = (x%n != 0 && ((x < 0) == (n < 0))) ? q + 1 : q;
-    if (c != 0 && (c > detail::i64_max/(n < 0 ? -n : n))) return -1;
-    return n*c;
+    constexpr i64 i64_min = std::numeric_limits<i64>::min();
+    if (n == i64_min) { // multiples of 2^63 representable in int64: INT64_MIN and 0
+        return x < 0 ? i64_min : 0;
+    }
+    const i64 m = n > 0 ? n : -n;
+    const i64 r = x % m;                          // sign of x, |r| < m
+    if (r == 0) return x;
+    if (n > 0) {                                  // round up
+        if (x > 0) return (x > detail::i64_max - (m - r)) ? -1 : x + (m - r);
+        return x - r;                             // r < 0: toward zero, cannot overflow
+    }
+    if (x > 0) return x - r;                      // round down, 0 < r < m
+    return (x < i64_min + (m + r)) ? -1 : x - (m + r); // -m < r < 0
 }
 
 // Self-checks: the README's handheld checks and the reference tests
@@ -143,5 +155,15 @@ static_assert(pages(9216, 4096) == 3 && pages(8192, 4096) == 2 && pages(0, 4096)
 static_assert(inrange(5, 0, 5) == 1 && inrange(6, 0, 5) == 0 && inrange(1, 3, 2) == -1, "addrmath inrange");
 static_assert(fits(i64(1) << 62, i64(1) << 62, 63) == 1 && fits(1, 4, 2) == 0 && fits(0, 4, 2) == 1, "addrmath fits");
 static_assert(astep(4100, 4) == 4100 && astep(4101, 4) == 4104, "addrmath astep");
+// Boundary cases (int64 edges)
+static_assert(rend(std::numeric_limits<i64>::max(), 1) == std::numeric_limits<i64>::max(), "addrmath rend at INT64_MAX");
+static_assert(rend(std::numeric_limits<i64>::max(), 2) == -1, "addrmath rend overflow");
+static_assert(astep(-4101, 4) == -4100 && astep(5, -4) == 4 && astep(-5, -4) == -8, "addrmath astep signs");
+static_assert(astep(std::numeric_limits<i64>::min(), -1) == std::numeric_limits<i64>::min(), "addrmath astep INT64_MIN/-1");
+static_assert(astep(std::numeric_limits<i64>::min(), 3) == std::numeric_limits<i64>::min() + 2, "addrmath astep INT64_MIN up");
+static_assert(astep(std::numeric_limits<i64>::min() + 1, -2) == std::numeric_limits<i64>::min(), "addrmath astep down to INT64_MIN");
+static_assert(astep(std::numeric_limits<i64>::min() + 1, -3) == -1, "addrmath astep below INT64_MIN");
+static_assert(astep(5, std::numeric_limits<i64>::min()) == 0 && astep(-5, std::numeric_limits<i64>::min()) == std::numeric_limits<i64>::min(), "addrmath astep n=INT64_MIN");
+static_assert(astep(std::numeric_limits<i64>::max(), 2) == -1, "addrmath astep overflow");
 
 } // namespace addrmath

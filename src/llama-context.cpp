@@ -21,6 +21,51 @@
 
 #ifdef GGML_USE_CUDA
 #include "qsa-host-geometry.h"
+
+#include <algorithm>
+
+// Extra graph nodes Qwen3.5-MoE host-backed attention needs at n_ctx: 0 unless
+// host-backed KV is in use (the live memory when it exists, otherwise the same
+// request test create_memory applies) and n_ctx is past the single-gather path.
+// (No flash-attention test here: it can still be "auto" when this first runs,
+// and create_memory refuses host-backed KV without it anyway.)
+static int64_t qwen35_host_attn_nodes(const llama_model & model, const llama_cparams & cparams,
+        const llama_memory_i * memory) {
+    if (model.arch != LLM_ARCH_QWEN35MOE) return 0;
+    bool host = cparams.host_kv_requested;
+    if (memory) {
+        const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(memory);
+        host = hyb && hyb->get_host_store() != nullptr;
+    }
+    if (!host || int64_t(cparams.n_ctx_seq) <= qsa_host::geometry::dense_max_cells) return 0;
+    int64_t attn_layers = 0;
+    int64_t n_head_kv = 0;
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        if (model.hparams.is_recr(il)) continue;
+        ++attn_layers;
+        n_head_kv = std::max<int64_t>(n_head_kv, model.hparams.n_head_kv(il));
+    }
+    return qsa_host::geometry::host_attn_graph_nodes(cparams.n_ctx_seq, attn_layers, n_head_kv,
+            qsa_host::geometry::chunk_cells_setting());
+}
+
+// Host memory one graph node of max_nodes costs, from ggml_backend_sched_new
+// (ggml/src/ggml-backend.cpp: context buffer of 2 x GGML_SCHED_MAX_SPLIT_INPUTS
+// (30) tensors per node, four backend-id arrays of (1 + 60) ints per node, and
+// the hash set) and from llm_graph_result (tensor overhead + graph overhead).
+// malloc'd up front: committed address space, touched only as graphs use it.
+static double sched_bytes_per_node(int64_t nodes, int n_backends, int n_copies) {
+    const double split_inputs = 30.0;
+    const double ctx_buffer = 2.0*split_inputs*sizeof(ggml_tensor);
+    const double id_arrays = 4.0*(1.0 + 2.0*split_inputs)*sizeof(int);
+    const double hash = 2.0*(sizeof(void *) + sizeof(int) + 1.0 + double(n_backends)*n_copies*sizeof(void *));
+    const double graph = nodes > 0 ? double(ggml_graph_overhead_custom(size_t(nodes), false))/double(nodes) : 0.0;
+    return ctx_buffer + id_arrays + hash + graph;
+}
+static double graph_result_bytes_per_node(int64_t nodes) {
+    return double(ggml_tensor_overhead()) +
+            (nodes > 0 ? double(ggml_graph_overhead_custom(size_t(nodes), false))/double(nodes) : 0.0);
+}
 #endif
 
 #include <algorithm>
@@ -1054,6 +1099,13 @@ llama_context::llama_context(
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+    // Same request test as llama_model::create_memory uses for host-backed KV
+    // (graph_max_nodes runs before the memory exists, so it cannot ask it).
+    {
+        const char * host_mib_env = getenv("BEL_QSA_HOST_MIB");
+        cparams.host_kv_requested = params.type_k == GGML_TYPE_NVFP4 || params.type_v == GGML_TYPE_NVFP4 ||
+                params.kv_host_mib > 0 || (host_mib_env && *host_mib_env);
+    }
 
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
@@ -1145,6 +1197,25 @@ llama_context::llama_context(
 
     {
         const int64_t max_nodes = graph_max_nodes();
+
+#ifdef GGML_USE_CUDA
+        // Launch geometry, graph side: what the chunk nodes reserved for n_ctx
+        // cost in host memory before the first token, so a target-context
+        // launch shows it up front.
+        if (const int64_t host_nodes = qwen35_host_attn_nodes(model, cparams, nullptr); host_nodes > 0) {
+            const int64_t chunk = qsa_host::geometry::chunk_cells_setting();
+            const double sched_mib = double(max_nodes)*sched_bytes_per_node(max_nodes, 3,
+                    cparams.pipeline_parallel ? 4 : 1)/(1024.0*1024.0);
+            const double host_sched_mib = sched_mib*double(host_nodes)/double(max_nodes);
+            const double graph_mib = double(host_nodes)*graph_result_bytes_per_node(max_nodes)/(1024.0*1024.0);
+            LLAMA_LOG_INFO("%s: KV attention geometry: host-backed chunks add %lld graph nodes at n_ctx=%u "
+                    "(%lld x %lld-cell chunks per layer, max_nodes=%lld); about %.0f MiB of scheduler commit per scheduler "
+                    "(%.0f MiB of it for the chunks) and %.0f MiB per graph buffer; a larger BEL_QSA_CHUNK_CELLS "
+                    "trades attention workspace for fewer nodes\n", __func__, (long long) host_nodes, cparams.n_ctx_seq,
+                    (long long) qsa_host::geometry::plan_attn_chunks(cparams.n_ctx_seq, chunk).chunks, (long long) chunk,
+                    (long long) max_nodes, sched_mib, host_sched_mib, graph_mib);
+        }
+#endif
 
         // Opt-in multi-width graph cache (BEL_GRAPH_CACHE_SLOTS >= 2); default preserves 2-arena Q2.3O path.
         size_t n_cache_slots = 0;
@@ -3845,20 +3916,12 @@ uint32_t llama_context::graph_max_nodes() const {
 
 #ifdef GGML_USE_CUDA
     // Qwen3.5-MoE host-backed KV attention above 65,536 cells is built from
-    // fixed-size KV chunks, pages(n_ctx, chunk_cells) per full-attention layer
-    // (src/models/qwen35moe.cpp). Reserve their nodes for the target context
-    // up front, so the reserve graph at n_ctx fits on the first launch.
-    if (model.arch == LLM_ARCH_QWEN35MOE && cparams.flash_attn && cparams.kv_quantized &&
-            int64_t(cparams.n_ctx_seq) > qsa_host::geometry::dense_max_cells) {
-        int64_t attn_layers = 0;
-        int64_t n_head_kv = 0;
-        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
-            if (model.hparams.is_recr(il)) continue;
-            ++attn_layers;
-            n_head_kv = std::max<int64_t>(n_head_kv, model.hparams.n_head_kv(il));
-        }
-        const int64_t extra = qsa_host::geometry::host_attn_graph_nodes(cparams.n_ctx_seq, attn_layers,
-                n_head_kv, qsa_host::geometry::chunk_cells_setting());
+    // fixed-size KV chunks (src/models/qwen35moe.cpp); reserve their nodes for
+    // the target context so the reserve graph at n_ctx fits on the first
+    // launch. Only when host-backed attention is actually in use: every node
+    // here also costs scheduler and graph-metadata memory (logged at startup).
+    {
+        const int64_t extra = qwen35_host_attn_nodes(model, cparams, memory.get());
         res += (uint32_t) std::min<int64_t>(extra, int64_t(UINT32_MAX - res));
     }
 #endif

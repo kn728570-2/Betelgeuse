@@ -54,6 +54,9 @@ inline constexpr i64 block_record_bytes = 32;
 inline constexpr i64 hot_slot_record_bytes = 40;
 inline constexpr i64 history_slot_record_bytes = 16;
 inline constexpr i64 cell_record_bytes = 9; // uint8 state + uint64 hash
+// The 16-byte history slot record carries the free-list/LRU links (two uint32),
+// so the free list and LRU cost no bytes beyond the per-slot charge above.
+inline constexpr i64 max_ram_slots = i64(UINT32_MAX) - 1;
 
 // ---- checked arithmetic ----------------------------------------------------
 
@@ -130,8 +133,8 @@ inline i64 ram_budget_all_resident(i64 layers, i64 cells, i64 block_rows, i64 ro
         fixed = checked_add(fixed, checked_mul(blocks, nvfp4_scale_block_bytes, "scale plane"), "metadata");
         slot = nvfp4_payload_stride;
     }
-    // +1: the store requires fixed metadata strictly below the budget
-    return checked_add(checked_add(fixed, checked_mul(blocks, slot + history_slot_record_bytes, "RAM slots"), "RAM budget"), 1, "RAM budget");
+    // fixed < budget holds whenever there is at least one block, so no extra byte is needed
+    return checked_add(fixed, checked_mul(blocks, slot + history_slot_record_bytes, "RAM slots"), "RAM budget");
 }
 
 inline store_plan plan_store(const store_input & in) {
@@ -185,6 +188,10 @@ inline store_plan plan_store(const store_input & in) {
     const i64 slot_bytes = checked_add(p.ram_stride, history_slot_record_bytes, "slot");
     p.ram_slots = std::min(p.blocks, (in.ram_budget - p.fixed_metadata_bytes)/slot_bytes);
     if (!p.ram_slots) throw std::invalid_argument("QSA RAM history budget cannot hold one block");
+    // RAM slot free/LRU lists use 32-bit links inside the 16-byte slot record.
+    if (addrmath::inrange(p.ram_slots, 1, max_ram_slots) != 1) {
+        throw std::invalid_argument("QSA RAM history holds more than 4,294,967,294 blocks (32-bit slot links)");
+    }
     p.ram_history_bytes = checked_mul(p.ram_slots, p.ram_stride, "RAM history");
     p.host_metadata_bytes = checked_add(p.fixed_metadata_bytes,
             checked_mul(p.ram_slots, history_slot_record_bytes, "slot records"), "metadata");

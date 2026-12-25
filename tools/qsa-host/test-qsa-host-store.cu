@@ -594,6 +594,9 @@ void geometry_plan_target() {
     check(p.ram_resident_tokens == cells);
     // Interleaved slots need 655,360 x 4,096 B = 2.5 GiB more RAM, less the 640 MiB scale plane.
     check(all_inter - all_split == p.blocks*4096 - p.scale_plane_bytes);
+    // The all-resident budget is exact: one byte less already spills a block.
+    in.ram_budget = all_split - 1;
+    check(g::plan_store(in).overflow_blocks == 1);
     // One RAM slot short of all-resident: exactly one block spills to NVMe.
     in.ram_budget = all_split - 8192 - 16;
     const auto q = g::plan_store(in);

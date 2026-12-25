@@ -848,9 +848,16 @@ struct store::impl {
         bool leased = false;
     };
 
+    static constexpr uint32_t nil = UINT32_MAX; // no RAM slot (history slot list links)
+
     struct history_slot {
         size_t block_id = absent;
-        uint64_t last_use = 0;
+        // Intrusive links between RAM-slot indices: LRU order while the slot
+        // holds a block, free-list order while it is empty. They live in the
+        // same 16-byte record the plan charges per slot, so the free list and
+        // the LRU cost no RAM beyond the budget.
+        uint32_t prev = nil;
+        uint32_t next = nil;
     };
 
     struct disk_read {
@@ -911,7 +918,42 @@ struct store::impl {
     std::vector<unsigned char> history;
     anon_mmap history_mmap;
     std::vector<history_slot> history_slots;
-    std::vector<size_t> free_history_slots; // unused RAM slots (stack); avoids an O(slots) scan per new block
+    // RAM history slot lists (indices into history_slots): free slots, and
+    // occupied slots from most (lru_head) to least (lru_tail) recently used.
+    uint32_t free_head = nil;
+    uint32_t lru_head = nil;
+    uint32_t lru_tail = nil;
+    void lru_unlink(uint32_t s) {
+        auto & e = history_slots[s];
+        if (e.prev != nil) history_slots[e.prev].next = e.next; else lru_head = e.next;
+        if (e.next != nil) history_slots[e.next].prev = e.prev; else lru_tail = e.prev;
+        e.prev = e.next = nil;
+    }
+    void lru_push_front(uint32_t s) {
+        auto & e = history_slots[s];
+        e.prev = nil;
+        e.next = lru_head;
+        if (lru_head != nil) history_slots[lru_head].prev = s; else lru_tail = s;
+        lru_head = s;
+    }
+    void lru_touch(uint32_t s) { // O(1) replacement for the old last_use epoch
+        if (lru_head == s) return;
+        lru_unlink(s);
+        lru_push_front(s);
+    }
+    void free_push(uint32_t s) { // s must already be out of the LRU list
+        history_slots[s].prev = nil;
+        history_slots[s].next = free_head;
+        free_head = s;
+    }
+    uint32_t free_pop() {
+        const uint32_t s = free_head;
+        if (s != nil) {
+            free_head = history_slots[s].next;
+            history_slots[s].next = nil;
+        }
+        return s;
+    }
     aligned_buffer history_ram;        // RAM slots; split: payload plane only (ram_stride = 8,192 B)
     aligned_buffer io_staging;         // interleaved reconstruction buffer (both layouts)
     aligned_buffer payload_staging;    // split: payload read target (io thread writes, owner joins after wait)
@@ -1085,10 +1127,10 @@ struct store::impl {
         if (use_nvme) {
             const size_t count = size_t(geom.ram_slots);
             history_slots.resize(count);
-            // Free stack pops slot 0 first, the same first placement the old
-            // lowest-free-index scan produced.
-            free_history_slots.resize(count);
-            for (size_t s = 0; s < count; ++s) free_history_slots[s] = count - 1 - s;
+            // Free list 0 -> 1 -> ... -> count-1: slot 0 is handed out first, the
+            // same first placement the old lowest-free-index scan produced.
+            // (plan_store keeps count below the 32-bit link sentinel.)
+            for (size_t s = count; s-- > 0;) free_push(uint32_t(s));
             history_ram.allocate(metrics.ram_history_bytes);
             io_staging.allocate(disk_stride);
             if (c.split_planes) {
@@ -1116,6 +1158,34 @@ struct store::impl {
                         std::to_string(create_error) + ")");
             }
             nvme_handle.reset(created);
+            // Mark the file sparse before sizing it, so the full-length file
+            // (every block addressable) only takes disk space for the extents
+            // actually written, which is what the geometry plan budgets
+            // (disk_required_bytes <= BEL_QSA_NVME_MIB), and FSCTL_SET_ZERO_DATA
+            // in punch_disk_block really frees space. Without it NTFS allocates
+            // the whole file at SetEndOfFile.
+            {
+                OVERLAPPED ov = {};
+                DWORD returned = 0;
+                FILE_SET_SPARSE_BUFFER sparse = {};
+                sparse.SetSparse = TRUE;
+                BOOL ok = DeviceIoControl(created, FSCTL_SET_SPARSE, &sparse, sizeof(sparse),
+                        nullptr, 0, &returned, &ov);
+                if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(created, &ov, &returned, TRUE);
+                if (!ok) {
+                    // e.g. FAT/exFAT: the whole file is allocated, so it must fit on the volume.
+                    const DWORD sparse_error = GetLastError();
+                    ULARGE_INTEGER free_bytes = {};
+                    if (!GetDiskFreeSpaceExA(dir.c_str(), &free_bytes, nullptr, nullptr) ||
+                            free_bytes.QuadPart < uint64_t(file_bytes)) {
+                        throw std::runtime_error("QSA NVMe backing file cannot be sparse (Win32 error " +
+                                std::to_string(sparse_error) + ") and its full size of " +
+                                std::to_string(file_bytes) + " B does not fit the free space under BEL_QSA_NVME_PATH");
+                    }
+                    std::fprintf(stderr, "QSA NVMe: backing file is not sparse (Win32 error %lu); "
+                            "%zu B will be allocated up front\n", (unsigned long) sparse_error, file_bytes);
+                }
+            }
             LARGE_INTEGER size_li;
             size_li.QuadPart = LONGLONG(file_bytes);
             if (!SetFilePointerEx(created, size_li, nullptr, FILE_BEGIN) || !SetEndOfFile(created)) {
@@ -1458,7 +1528,7 @@ struct store::impl {
             block.history_dirty = false;
         }
         block.history_slot = absent;
-        entry = {};
+        entry.block_id = absent; // links are kept; the caller relinks the slot
     }
 
     size_t history_slot_for(size_t b) {
@@ -1466,7 +1536,7 @@ struct store::impl {
         if (block.history_slot != absent) {
             auto & entry = history_slots[block.history_slot];
             if (entry.block_id == b) {
-                entry.last_use = ++epoch;
+                lru_touch(uint32_t(block.history_slot));
                 ++metrics.ram_history_hits;
                 return block.history_slot;
             }
@@ -1499,23 +1569,21 @@ struct store::impl {
             block.disk_valid = false;
             metrics.nvme_resident_bytes -= payload_stride;
         }
-        size_t victim = absent;
-        while (!free_history_slots.empty()) {
-            const size_t s = free_history_slots.back();
-            free_history_slots.pop_back();
-            if (history_slots[s].block_id == absent) { victim = s; break; }
+        // O(1) victim: a free slot if there is one, otherwise the least
+        // recently used slot (tail of the LRU list). Same policy as the old
+        // lowest-free-index / smallest-epoch scans, without scanning every
+        // RAM slot on each miss once RAM is full.
+        uint32_t s32 = free_pop();
+        if (s32 == nil) {
+            s32 = lru_tail;
+            if (s32 == nil) throw std::logic_error("QSA RAM history has no evictable block");
+            evict_history_slot(s32); // may throw (NVMe budget): lists still intact
+            lru_unlink(s32);
         }
-        if (victim == absent) {
-            // RAM full: least recently used slot (linear scan, only on overflow).
-            for (size_t s = 0; s < history_slots.size(); ++s) {
-                if (victim == absent || history_slots[s].last_use < history_slots[victim].last_use) victim = s;
-            }
-        }
-        if (victim == absent) throw std::logic_error("QSA RAM history has no evictable block");
-        evict_history_slot(victim);
+        const size_t victim = s32;
         auto & entry = history_slots[victim];
         entry.block_id = b;
-        entry.last_use = ++epoch;
+        lru_push_front(s32);
         block.history_slot = victim;
         if (restore) {
             std::memcpy(history_ptr(victim), restore, ram_stride);
@@ -1531,7 +1599,7 @@ struct store::impl {
         if (cfg.nvme_path && *cfg.nvme_path) {
             auto & block = directory[b];
             if (block.history_slot != absent && history_slots[block.history_slot].block_id == b) {
-                history_slots[block.history_slot].last_use = ++epoch;
+                lru_touch(uint32_t(block.history_slot));
                 ++metrics.ram_history_hits;
                 if (split()) {
                     join_rows(b, history_ptr(block.history_slot), offset, bytes, dst);
@@ -2100,8 +2168,10 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
         if (p.cfg.nvme_path && *p.cfg.nvme_path) {
             auto & block = p.directory[b];
             if (block.history_slot != impl::absent && p.history_slots[block.history_slot].block_id == b) {
-                p.history_slots[block.history_slot] = {};
-                p.free_history_slots.push_back(block.history_slot);
+                const uint32_t s32 = uint32_t(block.history_slot);
+                p.lru_unlink(s32);
+                p.history_slots[s32].block_id = impl::absent;
+                p.free_push(s32);
             }
             if (block.disk_valid) {
                 p.punch_disk_block(b);
