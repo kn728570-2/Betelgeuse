@@ -460,18 +460,118 @@ struct win_file_handle {
 
 struct events {
     cudaStream_t stream = nullptr;
-    cudaEvent_t ready = nullptr;
-    cudaEvent_t done = nullptr;
+    cudaEvent_t ready[2] = {nullptr, nullptr};
+    cudaEvent_t done[2] = {nullptr, nullptr};
+    cudaEvent_t pack_done[2] = {nullptr, nullptr};
+    cudaEvent_t stage_done = nullptr;
     void allocate() {
         cu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        cu(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
-        cu(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+        for (int i = 0; i < 2; ++i) {
+            cu(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming));
+            cu(cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming));
+            cu(cudaEventCreateWithFlags(&pack_done[i], cudaEventDisableTiming));
+        }
+        cu(cudaEventCreateWithFlags(&stage_done, cudaEventDisableTiming));
     }
     ~events() {
-        if (done) cudaEventDestroy(done);
-        if (ready) cudaEventDestroy(ready);
+        if (stage_done) cudaEventDestroy(stage_done);
+        for (int i = 0; i < 2; ++i) {
+            if (pack_done[i]) cudaEventDestroy(pack_done[i]);
+            if (done[i]) cudaEventDestroy(done[i]);
+            if (ready[i]) cudaEventDestroy(ready[i]);
+        }
         if (stream) cudaStreamDestroy(stream);
     }
+};
+
+struct host_pin_guard {
+    void * p = nullptr;
+    void * dev_ptr = nullptr;
+    size_t size = 0;
+    bool registered = false;
+    bool mapped = false;
+
+    bool register_range(void * ptr, size_t bytes, const char * label, bool allow_mapped) {
+        unregister();
+        if (!ptr || !bytes) return false;
+        if (const char * env = std::getenv("BEL_QSA_NO_HOST_PIN")) {
+            if (env[0] == '1' && env[1] == '\0') return false;
+        }
+        if (allow_mapped) {
+            const cudaError_t err = cudaHostRegister(ptr, bytes, cudaHostRegisterMapped);
+            if (err == cudaSuccess) {
+                void * dp = nullptr;
+                const cudaError_t gerr = cudaHostGetDevicePointer(&dp, ptr, 0);
+                if (gerr == cudaSuccess && dp) {
+                    p = ptr;
+                    dev_ptr = dp;
+                    size = bytes;
+                    registered = true;
+                    mapped = true;
+                    return true;
+                }
+                (void) cudaGetLastError();
+                p = ptr;
+                dev_ptr = nullptr;
+                size = bytes;
+                registered = true;
+                mapped = false;
+                return true;
+            }
+            (void) cudaGetLastError();
+        }
+        const cudaError_t err = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+        if (err == cudaSuccess) {
+            p = ptr;
+            dev_ptr = nullptr;
+            size = bytes;
+            registered = true;
+            mapped = false;
+            return true;
+        }
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "QSA host: cudaHostRegister(%s, %zu B) failed (%s); "
+                     "falling back to staged copies\n", label, bytes, cudaGetErrorString(err));
+        return false;
+    }
+
+    void unregister() noexcept {
+        if (registered && p) {
+            cudaHostUnregister(p);
+        }
+        p = nullptr;
+        dev_ptr = nullptr;
+        size = 0;
+        registered = false;
+        mapped = false;
+    }
+
+    ~host_pin_guard() { unregister(); }
+};
+
+struct split_admit_desc {
+    uint32_t dst_slot;
+    uint32_t src_hslot;
+    uint32_t block_id;
+    uint32_t pad;
+};
+
+struct split_row_desc {
+    uint32_t dst_row;
+    uint32_t src_hslot;
+    uint32_t block_id;
+    uint32_t row_in_block;
+};
+
+struct copy_block_desc {
+    uint64_t src_byte_off;
+    uint32_t dst_slot;
+    uint32_t pad;
+};
+
+struct copy_run_item {
+    const unsigned char * src;
+    size_t dst_slot;
 };
 
 // One warp per selected row, adapted from BasinKV's QSA hot/UVA gather; copy raw bytes instead of dequantizing.
@@ -479,9 +579,98 @@ __global__ void pack(const unsigned char * const * src, unsigned char * dst, siz
     const uint32_t row = blockIdx.x*4 + threadIdx.x/32;
     const uint32_t lane = threadIdx.x%32;
     if (row >= n) return;
-    const auto * from = reinterpret_cast<const uint32_t *>(src[row]);
+    const unsigned char * s = src[row];
+    if (!s) return;
+    const auto * from = reinterpret_cast<const uint32_t *>(s);
     auto * to = reinterpret_cast<uint32_t *>(dst + row*row_bytes);
     for (size_t i = lane; i < row_bytes/4; i += 32) to[i] = from[i];
+}
+
+// Recombine split-plane NVFP4 blocks (8,192 B payload in pinned history_ram +
+// 1,024 B scales in pinned scale_plane) directly into GPU hot slots (9,216 B
+// interleaved), byte-identical to join_nvfp4_block(). Grid: (n_blocks), Block: (256).
+__global__ void join_split_blocks_kernel(
+        const unsigned char * __restrict__ history_ram_dev,
+        const unsigned char * __restrict__ scale_plane_dev,
+        unsigned char * __restrict__ hot_dev,
+        const split_admit_desc * __restrict__ descs,
+        size_t ram_stride,
+        size_t scale_block_bytes,
+        size_t block_bytes,
+        uint32_t n_blocks) {
+    const uint32_t idx_blk = blockIdx.x;
+    if (idx_blk >= n_blocks) return;
+    const split_admit_desc d = descs[idx_blk];
+    const uint32_t * __restrict__ pay32 = reinterpret_cast<const uint32_t *>(
+            history_ram_dev + size_t(d.src_hslot)*ram_stride);
+    const uint32_t * __restrict__ scl32 = reinterpret_cast<const uint32_t *>(
+            scale_plane_dev + size_t(d.block_id)*scale_block_bytes);
+    uint32_t * __restrict__ dst32 = reinterpret_cast<uint32_t *>(
+            hot_dev + size_t(d.dst_slot)*block_bytes);
+    const uint32_t t = threadIdx.x;
+    // 16 rows * 4 sub-rows = 64 sub-rows. Each sub-row is 36 uint32s:
+    // 32 uint32s (128 B) payload followed by 4 uint32s (16 B) E4M3 scales.
+    #pragma unroll
+    for (uint32_t i = t; i < 2048u; i += 256u) {
+        const uint32_t sr = i >> 5;
+        const uint32_t pw = i & 31u;
+        dst32[sr*36u + pw] = pay32[i];
+    }
+    // 64 sub-rows * 4 uint32s = 256 uint32s of scales (one per thread).
+    const uint32_t sr = t >> 2;
+    const uint32_t sw = t & 3u;
+    dst32[sr*36u + 32u + sw] = scl32[t];
+}
+
+// Gather and recombine individual split-plane NVFP4 rows directly from pinned
+// history_ram + scale_plane into packed[dst_row], one warp (32 threads) per row.
+// Grid: ((n_rows + 3)/4), Block: (128).
+__global__ void pack_split_rows_kernel(
+        const unsigned char * __restrict__ history_ram_dev,
+        const unsigned char * __restrict__ scale_plane_dev,
+        unsigned char * __restrict__ packed_dev,
+        const split_row_desc * __restrict__ descs,
+        size_t ram_stride,
+        size_t scale_block_bytes,
+        uint32_t n_rows) {
+    const uint32_t idx = blockIdx.x*4u + threadIdx.x/32u;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (idx >= n_rows) return;
+    const split_row_desc d = descs[idx];
+    const uint32_t * __restrict__ pay32 = reinterpret_cast<const uint32_t *>(
+            history_ram_dev + size_t(d.src_hslot)*ram_stride + size_t(d.row_in_block)*512u);
+    const uint32_t * __restrict__ scl32 = reinterpret_cast<const uint32_t *>(
+            scale_plane_dev + size_t(d.block_id)*scale_block_bytes + size_t(d.row_in_block)*64u);
+    uint32_t * __restrict__ dst32 = reinterpret_cast<uint32_t *>(
+            packed_dev + size_t(d.dst_row)*576u);
+    #pragma unroll
+    for (uint32_t s = 0; s < 4u; ++s) {
+        dst32[s*36u + lane] = pay32[s*32u + lane];
+    }
+    if (lane < 16u) {
+        const uint32_t s = lane >> 2;
+        const uint32_t sw = lane & 3u;
+        dst32[s*36u + 32u + sw] = scl32[lane];
+    }
+}
+
+// Copy whole interleaved/dense blocks from a pinned-mapped host buffer into
+// GPU hot slots in one launch. Grid: (n_blocks), Block: (256).
+__global__ void copy_blocks_kernel(
+        const unsigned char * __restrict__ src_base_dev,
+        unsigned char * __restrict__ hot_dev,
+        const copy_block_desc * __restrict__ descs,
+        size_t block_bytes,
+        uint32_t n_blocks) {
+    const uint32_t idx_blk = blockIdx.x;
+    if (idx_blk >= n_blocks) return;
+    const copy_block_desc d = descs[idx_blk];
+    const uint32_t * __restrict__ from = reinterpret_cast<const uint32_t *>(src_base_dev + d.src_byte_off);
+    uint32_t * __restrict__ to = reinterpret_cast<uint32_t *>(hot_dev + size_t(d.dst_slot)*block_bytes);
+    const size_t words = block_bytes/4;
+    for (size_t i = threadIdx.x; i < words; i += 256u) {
+        to[i] = from[i];
+    }
 }
 
 __global__ void scatter(const unsigned char * src, unsigned char * dst, const uint32_t * offsets, size_t row_bytes, uint32_t n) {
@@ -659,6 +848,54 @@ __global__ void scan_word_prefix(uint32_t * prefix, uint32_t words) {
         running += c;
     }
     prefix[words] = running;
+}
+
+// Parallel single-block exclusive prefix sum over `words` uint32s in `prefix[]`,
+// writing the total selected count into `prefix[words]`. Launch <<<1, 256>>>.
+__global__ void scan_word_prefix_parallel(uint32_t * prefix, uint32_t words) {
+    __shared__ uint32_t smem[256];
+    __shared__ uint32_t carry;
+    const uint32_t t = threadIdx.x;
+    if (t == 0) carry = 0;
+    __syncthreads();
+    for (uint32_t base = 0; base < words; base += 256u) {
+        const uint32_t idx = base + t;
+        smem[t] = (idx < words) ? prefix[idx] : 0u;
+        __syncthreads();
+        for (uint32_t off = 1u; off < 256u; off <<= 1) {
+            const uint32_t add = (t >= off) ? smem[t - off] : 0u;
+            __syncthreads();
+            smem[t] += add;
+            __syncthreads();
+        }
+        const uint32_t excl = (t > 0 ? smem[t - 1] : 0u) + carry;
+        if (idx < words) prefix[idx] = excl;
+        __syncthreads();
+        if (t == 0) carry += smem[255];
+        __syncthreads();
+    }
+    if (t == 0) prefix[words] = carry;
+}
+
+// Expand bitmap into sorted cell IDs without trapping if prefix[words] > cap
+// (host checks invalid and count > tile_rows and throws the exact exception).
+__global__ void expand_bitmap_bounded(
+        const uint32_t * __restrict__ bitmap,
+        const uint32_t * __restrict__ prefix,
+        uint32_t * __restrict__ cells,
+        uint32_t words,
+        uint32_t cap) {
+    const uint32_t w = blockIdx.x*blockDim.x + threadIdx.x;
+    if (w >= words) return;
+    if (prefix[words] > cap) return;
+    uint32_t bits = bitmap[w];
+    if (!bits) return;
+    uint32_t pos = prefix[w];
+    while (bits) {
+        const uint32_t b = (uint32_t) __ffs((int) bits) - 1u;
+        cells[pos++] = w*32u + b;
+        bits &= bits - 1u;
+    }
 }
 
 __global__ void set_mask_from_bitmap(const int32_t * ids, const uint32_t * bitmap,
@@ -840,15 +1077,22 @@ struct store::impl {
         bool history_dirty = false;
         bool disk_valid = false;
     };
+    static constexpr uint32_t nil = UINT32_MAX; // no slot (intrusive list links)
+
+    enum hot_slot_state : uint8_t {
+        HOT_FREE = 0,
+        HOT_LRU = 1,
+        HOT_LEASED = 2,
+    };
     struct slot {
         size_t block_id = absent;
         uint64_t generation = 0;
-        uint64_t last_use = 0;
         uint64_t dirty_rows = 0;
+        uint32_t prev = nil;
+        uint32_t next = nil;
         bool leased = false;
+        uint8_t state = HOT_FREE;
     };
-
-    static constexpr uint32_t nil = UINT32_MAX; // no RAM slot (history slot list links)
 
     struct history_slot {
         size_t block_id = absent;
@@ -913,6 +1157,113 @@ struct store::impl {
     int device;
     std::vector<block> directory;
     std::vector<slot> slots;
+    // O(1) hot-slot index: free list, unleased LRU (MRU at head, LRU at tail),
+    // and leased list (MRU at head). Links live in the 40 B slot record.
+    uint32_t hot_free_head = nil;
+    uint32_t hot_lru_head = nil;
+    uint32_t hot_lru_tail = nil;
+    uint32_t hot_leased_head = nil;
+    uint32_t hot_leased_tail = nil;
+    void hot_free_push(uint32_t s) {
+        slots[s].prev = nil;
+        slots[s].next = hot_free_head;
+        slots[s].state = HOT_FREE;
+        hot_free_head = s;
+    }
+    uint32_t hot_free_pop() {
+        const uint32_t s = hot_free_head;
+        if (s != nil) {
+            hot_free_head = slots[s].next;
+            slots[s].next = nil;
+        }
+        return s;
+    }
+    void hot_lru_unlink(uint32_t s) {
+        auto & e = slots[s];
+        if (e.prev != nil) slots[e.prev].next = e.next; else hot_lru_head = e.next;
+        if (e.next != nil) slots[e.next].prev = e.prev; else hot_lru_tail = e.prev;
+        e.prev = e.next = nil;
+    }
+    void hot_lru_push_front(uint32_t s) {
+        auto & e = slots[s];
+        e.prev = nil;
+        e.next = hot_lru_head;
+        if (hot_lru_head != nil) slots[hot_lru_head].prev = s; else hot_lru_tail = s;
+        hot_lru_head = s;
+    }
+    void hot_leased_unlink(uint32_t s) {
+        auto & e = slots[s];
+        if (e.prev != nil) slots[e.prev].next = e.next; else hot_leased_head = e.next;
+        if (e.next != nil) slots[e.next].prev = e.prev; else hot_leased_tail = e.prev;
+        e.prev = e.next = nil;
+    }
+    void hot_leased_push_front(uint32_t s) {
+        auto & e = slots[s];
+        e.prev = nil;
+        e.next = hot_leased_head;
+        if (hot_leased_head != nil) slots[hot_leased_head].prev = s; else hot_leased_tail = s;
+        hot_leased_head = s;
+    }
+    void hot_init(size_t n) {
+        slots.assign(n, {});
+        hot_free_head = hot_lru_head = hot_lru_tail = hot_leased_head = hot_leased_tail = nil;
+        for (size_t s = n; s-- > 0;) hot_free_push(uint32_t(s));
+    }
+    void hot_lease(size_t s) {
+        auto & e = slots[s];
+        if (e.state == HOT_LEASED) return;
+        if (e.state == HOT_LRU) hot_lru_unlink(uint32_t(s));
+        e.leased = true;
+        e.state = HOT_LEASED;
+        hot_leased_push_front(uint32_t(s));
+    }
+    void hot_touch(size_t s) {
+        const uint32_t s32 = uint32_t(s);
+        auto & e = slots[s];
+        if (e.state == HOT_LEASED) {
+            if (hot_leased_head != s32) {
+                hot_leased_unlink(s32);
+                hot_leased_push_front(s32);
+            }
+        } else if (e.state == HOT_LRU) {
+            if (hot_lru_head != s32) {
+                hot_lru_unlink(s32);
+                hot_lru_push_front(s32);
+            }
+        }
+    }
+    void hot_unlease(size_t s) {
+        const uint32_t s32 = uint32_t(s);
+        auto & e = slots[s];
+        if (e.state == HOT_LEASED) {
+            hot_leased_unlink(s32);
+            e.leased = false;
+            e.state = HOT_LRU;
+            hot_lru_push_front(s32);
+        } else if (e.state == HOT_LRU) {
+            hot_touch(s);
+        }
+    }
+    void hot_unlease_all() {
+        if (hot_leased_head == nil) return;
+        for (uint32_t cur = hot_leased_head; cur != nil; cur = slots[cur].next) {
+            slots[cur].leased = false;
+            slots[cur].state = HOT_LRU;
+        }
+        slots[hot_leased_tail].next = hot_lru_head;
+        if (hot_lru_head != nil) slots[hot_lru_head].prev = hot_leased_tail;
+        else hot_lru_tail = hot_leased_tail;
+        hot_lru_head = hot_leased_head;
+        hot_leased_head = hot_leased_tail = nil;
+    }
+    void hot_free(size_t s) {
+        const uint32_t s32 = uint32_t(s);
+        auto & e = slots[s];
+        if (e.state == HOT_LRU) hot_lru_unlink(s32);
+        else if (e.state == HOT_LEASED) hot_leased_unlink(s32);
+        e = {};
+        hot_free_push(s32);
+    }
     std::vector<uint8_t> cell_state;
     std::vector<uint64_t> cell_hash;
     std::vector<unsigned char> history;
@@ -959,6 +1310,10 @@ struct store::impl {
     aligned_buffer payload_staging;    // split: payload read target (io thread writes, owner joins after wait)
     std::vector<unsigned char> scale_plane; // split: resident E4M3 scales for every block, by block_id,
                                             // authoritative whether the payload is in RAM or on NVMe
+    host_pin_guard history_ram_pin;
+    host_pin_guard scale_plane_pin;
+    host_pin_guard history_host_pin;
+    bool can_map_host = false;
     size_t last_read_block = absent;
     file_descriptor nvme_fd;
 #ifdef _WIN32
@@ -969,8 +1324,32 @@ struct store::impl {
     std::deque<disk_read *> io_queue;
     std::thread io_thread;
     bool io_stopping = false;
-    pinned_buffer history_pin, stage, ptrs, writeback, q4_cells;
-    device_buffer hot, packed, device_stage, device_ptrs, device_write, direct_valid;
+    pinned_buffer history_pin, stage, ptrs[2], writeback, q4_cells[2];
+    device_buffer hot, packed[2], device_stage, device_ptrs[2], device_write, direct_valid;
+    // Double-buffered GPU gather descriptor buffers (allocated when pin_budget allows).
+    pinned_buffer gather_desc_host[2];
+    device_buffer gather_desc_dev[2];
+    size_t gather_desc_bytes = 0;
+    // Dedicated device-side bitmap selector workspace and stream/events.
+    cudaStream_t sel_stream = nullptr;
+    cudaEvent_t sel_in_ready[2] = {nullptr, nullptr};
+    cudaEvent_t sel_done[2] = {nullptr, nullptr};
+    device_buffer sel_dev[2];
+    pinned_buffer sel_host[2];
+    size_t sel_dev_bytes = 0;
+    uint32_t sel_host_cap = 0;
+    bool sel_pending[2] = {false, false};
+    int sel_next_buf = 0;
+    bool double_buf = false;
+    int active_tile_buf = 0;
+    int next_tile_buf = 0;
+    bool tile_pending[2] = {false, false};
+    bool pack_pending[2] = {false, false};
+    bool stage_pending = false;
+    std::vector<split_admit_desc> gather_split_admits;
+    std::vector<copy_block_desc> gather_copy_admits;
+    std::vector<copy_run_item> gather_copy_runs;
+    std::vector<split_row_desc> gather_split_cold;
     size_t direct_valid_words = 0;
     std::vector<uint32_t> direct_removed;
     direct_kv_storage hot_direct;
@@ -1027,7 +1406,6 @@ struct store::impl {
     FILE * trace_fp = nullptr;
     uint64_t epoch = 0;
     bool live = false;
-    bool pending = false;
     bool failed = false;
 
     explicit impl(const config & c) : cfg(c) {
@@ -1096,10 +1474,16 @@ struct store::impl {
         if (!c.direct && metrics.pinned_bytes > c.pin_budget) throw std::invalid_argument("QSA host pin budget exceeded");
         metrics.gpu_work_bytes = add(add(add(rows_bytes, device_ptr_bytes), write_bytes), c.uva ? 0 : rows_bytes);
         cu(cudaGetDevice(&device));
+    {
+        int mapped = 0;
+        if (cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, device) == cudaSuccess) {
+            can_map_host = (mapped != 0);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
         if (c.uva) {
-            int mapped = 0;
-            cu(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, device));
-            if (!mapped) throw std::runtime_error("QSA host UVA unavailable");
+        if (!can_map_host) throw std::runtime_error("QSA host UVA unavailable");
         }
         if (c.direct) {
             metrics.ram_history_bytes = metrics.host_metadata_bytes = metrics.pinned_bytes = 0;
@@ -1112,7 +1496,7 @@ struct store::impl {
             cu(cudaDeviceSynchronize());
             direct_removed.assign(mul(c.layers, direct_valid_words), 0);
             metrics.gpu_work_bytes = add(device_ptr_bytes, dv_bytes);
-            device_ptrs.allocate(device_ptr_bytes);
+        device_ptrs[0].allocate(device_ptr_bytes);
             metrics.gpu_hot_bytes = hot_direct.mapped_bytes();
             metrics.gpu_hot_reserved_bytes = hot_direct.reserved_bytes();
             metrics.direct_mapped_cells = hot_direct.mapped_cells;
@@ -1121,7 +1505,7 @@ struct store::impl {
         }
         sync.allocate();
         directory.resize(blocks);
-        slots.resize(c.hot_blocks);
+    hot_init(c.hot_blocks);
         cell_state.resize(mul(c.cells, c.layers), 0);
         cell_hash.resize(mul(c.cells, c.layers), 0);
         if (use_nvme) {
@@ -1132,9 +1516,11 @@ struct store::impl {
             // (plan_store keeps count below the 32-bit link sentinel.)
             for (size_t s = count; s-- > 0;) free_push(uint32_t(s));
             history_ram.allocate(metrics.ram_history_bytes);
+        history_ram_pin.register_range(history_ram.p, history_ram.size, "history_ram", can_map_host);
             io_staging.allocate(disk_stride);
             if (c.split_planes) {
                 scale_plane.assign(metrics.scale_plane_bytes, 0);
+            scale_plane_pin.register_range(scale_plane.data(), scale_plane.size(), "scale_plane", can_map_host);
                 payload_staging.allocate(payload_stride);
             }
 #ifdef _WIN32
@@ -1222,14 +1608,15 @@ struct store::impl {
         }
         // DMA/UVA history backing: allocated lazily by ensure_history().
         stage.allocate(stage_bytes);
-        ptrs.allocate(ptr_bytes);
-        q4_cells.allocate(mul(c.tile_rows, sizeof(uint32_t)));
+    ptrs[0].allocate(ptr_bytes);
+    q4_cells[0].allocate(mul(c.tile_rows, sizeof(uint32_t)));
         writeback.allocate(block_bytes);
         hot.allocate(metrics.gpu_hot_bytes);
-        packed.allocate(rows_bytes);
+    packed[0].allocate(rows_bytes);
         device_write.allocate(write_bytes);
-        device_ptrs.allocate(device_ptr_bytes);
+    device_ptrs[0].allocate(device_ptr_bytes);
         if (!c.uva) device_stage.allocate(rows_bytes);
+    init_selector_and_double_buf(rows_bytes);
         if (const char * path = std::getenv("BEL_QSA_TRACE")) {
             if (*path) {
                 trace_fp = std::fopen(path, "wb");
@@ -1245,10 +1632,76 @@ struct store::impl {
         if (use_nvme) io_thread = std::thread([this] { io_loop(); });
     }
 
+void init_selector_and_double_buf(size_t rows_bytes) {
+    cu(cudaStreamCreateWithFlags(&sel_stream, cudaStreamNonBlocking));
+    for (int i = 0; i < 2; ++i) {
+        cu(cudaEventCreateWithFlags(&sel_in_ready[i], cudaEventDisableTiming));
+        cu(cudaEventCreateWithFlags(&sel_done[i], cudaEventDisableTiming));
+    }
+    sel_dev_bytes = device_ptr_bytes;
+    sel_dev[0].allocate(sel_dev_bytes);
+    sel_host_cap = std::min<uint32_t>(cfg.tile_rows, 16384u);
+    const size_t sel_host_bytes = size_t(sel_host_cap + 2u)*sizeof(uint32_t);
+    const size_t q4_bytes = mul(cfg.tile_rows, sizeof(uint32_t));
+    const size_t desc_bytes = mul(size_t(cfg.tile_rows), sizeof(split_admit_desc));
+    // Enable double-buffered tiles and dedicated selector pinned buffers when
+    // pin_budget and VRAM permit; otherwise fall back cleanly to single-buffered.
+    const size_t extra_pin_sel = add(sel_host_bytes, sel_host_bytes);
+    const size_t extra_pin_db = add(add(ptr_bytes, q4_bytes), mul(desc_bytes, 2));
+    const bool pin_ok_sel = add(metrics.pinned_bytes, extra_pin_sel) <= cfg.pin_budget;
+    if (pin_ok_sel) {
+        try {
+            sel_host[0].allocate(sel_host_bytes);
+            sel_host[1].allocate(sel_host_bytes);
+        } catch (...) {
+            sel_host[0].reset();
+            sel_host[1].reset();
+        }
+    }
+    if (pin_ok_sel && add(add(metrics.pinned_bytes, extra_pin_sel), extra_pin_db) <= cfg.pin_budget) {
+        try {
+            packed[1].allocate(rows_bytes);
+            ptrs[1].allocate(ptr_bytes);
+            q4_cells[1].allocate(q4_bytes);
+            device_ptrs[1].allocate(device_ptr_bytes);
+            sel_dev[1].allocate(sel_dev_bytes);
+            gather_desc_host[0].allocate(desc_bytes);
+            gather_desc_host[1].allocate(desc_bytes);
+            gather_desc_dev[0].allocate(desc_bytes);
+            gather_desc_dev[1].allocate(desc_bytes);
+            gather_desc_bytes = desc_bytes;
+            double_buf = true;
+            metrics.gpu_work_bytes = add(metrics.gpu_work_bytes,
+                    add(add(rows_bytes, device_ptr_bytes), add(sel_dev_bytes, mul(desc_bytes, 2))));
+        } catch (...) {
+            packed[1].reset();
+            ptrs[1].reset();
+            q4_cells[1].reset();
+            device_ptrs[1].reset();
+            sel_dev[1].reset();
+            gather_desc_host[0].reset();
+            gather_desc_host[1].reset();
+            gather_desc_dev[0].reset();
+            gather_desc_dev[1].reset();
+            gather_desc_bytes = 0;
+            double_buf = false;
+        }
+    }
+}
+
     ~impl() {
         cudaSetDevice(device);
-        if (pending) cudaEventSynchronize(sync.done);
+    for (int i = 0; i < 2; ++i) {
+        if (tile_pending[i]) cudaEventSynchronize(sync.done[i]);
+        if (sel_pending[i]) cudaEventSynchronize(sel_done[i]);
+    }
         if (sync.stream) cudaStreamSynchronize(sync.stream);
+    if (sel_stream) cudaStreamSynchronize(sel_stream);
+    for (int i = 0; i < 2; ++i) {
+        if (sel_done[i]) cudaEventDestroy(sel_done[i]);
+        if (sel_in_ready[i]) cudaEventDestroy(sel_in_ready[i]);
+    }
+    if (sel_stream) cudaStreamDestroy(sel_stream);
         if (io_thread.joinable()) {
             {
                 std::lock_guard<std::mutex> lock(io_mutex);
@@ -1257,6 +1710,9 @@ struct store::impl {
             io_ready.notify_one();
             io_thread.join();
         }
+    history_ram_pin.unregister();
+    scale_plane_pin.unregister();
+    history_host_pin.unregister();
         if (trace_fp) std::fclose(trace_fp);
     }
 
@@ -1285,6 +1741,9 @@ struct store::impl {
             {
                 history.assign(metrics.history_bytes, 0);
                 host = history.data();
+            }
+            if (metrics.history_bytes > 0 && metrics.history_bytes <= cfg.history_budget) {
+                history_host_pin.register_range(host, metrics.history_bytes, "history", can_map_host);
             }
         }
         metrics.history_live = true;
@@ -1660,15 +2119,46 @@ struct store::impl {
         if (failed) throw std::runtime_error("QSA host store failed");
         if (live) throw std::logic_error("QSA host tile still leased");
         if (!resident_flushing && resident_flush_hook && resident_dirty()) resident_flush_hook();
-        if (pending) {
+        for (int i = 0; i < 2; ++i) {
+            if (tile_pending[i]) {
+                const auto start = std::chrono::steady_clock::now();
+                cu(cudaEventSynchronize(sync.done[i]));
+                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+                metrics.lease_wait_ns += elapsed;
+                metrics.sync_wait_ns += elapsed;
+                tile_pending[i] = false;
+            }
+            if (pack_pending[i]) {
+                cu(cudaEventSynchronize(sync.pack_done[i]));
+                pack_pending[i] = false;
+            }
+        }
+        if (stage_pending) {
+            cu(cudaEventSynchronize(sync.stage_done));
+            stage_pending = false;
+        }
+        hot_unlease_all();
+    }
+
+    void prepare_gather(int bi) {
+        if (cfg.direct) throw std::logic_error("host paging is unavailable for direct NVFP4");
+        cu(cudaSetDevice(device));
+        if (failed) throw std::runtime_error("QSA host store failed");
+        if (live) throw std::logic_error("QSA host tile still leased");
+        if (!resident_flushing && resident_flush_hook && resident_dirty()) resident_flush_hook();
+        if (tile_pending[bi]) {
             const auto start = std::chrono::steady_clock::now();
-            cu(cudaEventSynchronize(sync.done));
+            cu(cudaEventSynchronize(sync.done[bi]));
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
             metrics.lease_wait_ns += elapsed;
             metrics.sync_wait_ns += elapsed;
-            pending = false;
+            tile_pending[bi] = false;
         }
-        for (auto & s : slots) s.leased = false;
+        if (pack_pending[bi]) {
+            cu(cudaEventSynchronize(sync.pack_done[bi]));
+            pack_pending[bi] = false;
+        }
+        hot_unlease_all();
     }
 
     void sync_stream(cudaStream_t stream) {
@@ -1720,16 +2210,18 @@ struct store::impl {
     }
 
     size_t admit(size_t b) {
-        size_t victim = absent;
-        for (size_t s = 0; s < slots.size(); ++s) {
-            if (slots[s].leased) continue;
-            if (slots[s].block_id == absent) { victim = s; break; }
-            if (victim == absent || slots[s].last_use < slots[victim].last_use) victim = s;
+        uint32_t s32 = hot_free_pop();
+        bool from_lru = false;
+        if (s32 == nil) {
+            s32 = hot_lru_tail;
+            if (s32 == nil) return absent;
+            from_lru = true;
         }
-        if (victim == absent) return absent;
+        const size_t victim = s32;
         const bool dirty_victim = slots[victim].dirty_rows != 0;
         flush_slot(victim);
         auto & entry = slots[victim];
+        if (from_lru) hot_lru_unlink(s32);
         if (entry.block_id != absent) {
             directory[entry.block_id].slot = absent;
             ++metrics.evictions;
@@ -1738,14 +2230,22 @@ struct store::impl {
         }
         auto & block = directory[b];
         block.slot = victim;
-        entry = {b, block.generation, ++epoch, 0, true};
+        entry.block_id = b;
+        entry.generation = block.generation;
+        entry.dirty_rows = 0;
+        entry.prev = nil;
+        entry.next = nil;
+        entry.leased = true;
+        entry.state = HOT_LEASED;
+        hot_leased_push_front(s32);
         return victim;
     }
 
     void release(cudaStream_t stream) noexcept {
         const auto status = cudaSetDevice(device);
-        if (status == cudaSuccess && cudaEventRecord(sync.done, stream) == cudaSuccess) {
-            pending = true;
+        const int bi = active_tile_buf;
+        if (status == cudaSuccess && cudaEventRecord(sync.done[bi], stream) == cudaSuccess) {
+            tile_pending[bi] = true;
         } else {
             cudaDeviceSynchronize();
             failed = true;
@@ -1766,10 +2266,11 @@ store::tile::~tile() {
 const void * store::tile::data(cudaStream_t stream) {
     if (!pool || (consuming && stream != consumer)) throw std::logic_error("invalid QSA host tile consumer");
     cu(cudaSetDevice(pool->device));
-    cu(cudaStreamWaitEvent(stream, pool->sync.ready, 0));
+    const int bi = pool->active_tile_buf;
+    cu(cudaStreamWaitEvent(stream, pool->sync.ready[bi], 0));
     consumer = stream;
     consuming = true;
-    return pool->packed.p;
+    return pool->packed[bi].p;
 }
 
 void store::tile::copy_to_host(void * dst, size_t bytes) {
@@ -1795,12 +2296,13 @@ void store::tile::copy_q4(void * dst, const uint32_t * cells, size_t rows,
         if (cells[i] >= active_cells) throw std::invalid_argument("QSA host Q4 cell exceeds active context");
     }
     const auto * packed = static_cast<const unsigned char *>(data(stream));
+    const int bi = p->active_tile_buf;
     const size_t map_bytes = rows*sizeof(uint32_t);
-    std::memcpy(p->q4_cells.p, cells, map_bytes);
-    cu(cudaMemcpyAsync(p->device_ptrs.p, p->q4_cells.p, map_bytes, cudaMemcpyHostToDevice, stream));
+    std::memcpy(p->q4_cells[bi].p, cells, map_bytes);
+    cu(cudaMemcpyAsync(p->device_ptrs[bi].p, p->q4_cells[bi].p, map_bytes, cudaMemcpyHostToDevice, stream));
     p->metrics.h2d_metadata_bytes += map_bytes;
     cu(cudaMemsetAsync(dst, 0, size_t(cap)*576, stream));
-    scatter_q4_rows<<<rows, 128, 0, stream>>>(packed, static_cast<const uint32_t *>(p->device_ptrs.p),
+    scatter_q4_rows<<<rows, 128, 0, stream>>>(packed, static_cast<const uint32_t *>(p->device_ptrs[bi].p),
             static_cast<unsigned char *>(dst), rows, cap);
     cu(cudaGetLastError());
 }
@@ -1842,15 +2344,16 @@ void store::tile::copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_
         if (cells[i] >= active_cells) throw std::invalid_argument("QSA host NVFP4 cell exceeds active context");
     }
     const auto * packed = static_cast<const uint8_t *>(data(stream));
+    const int bi = p->active_tile_buf;
     const size_t map_bytes = rows*sizeof(uint32_t);
     if (map_bytes > p->device_ptr_bytes) throw std::invalid_argument("QSA NVFP4 cell map exceeds workspace");
-    std::memcpy(p->q4_cells.p, cells, map_bytes);
-    cu(cudaMemcpyAsync(p->device_ptrs.p, p->q4_cells.p, map_bytes, cudaMemcpyHostToDevice, stream));
+    std::memcpy(p->q4_cells[bi].p, cells, map_bytes);
+    cu(cudaMemcpyAsync(p->device_ptrs[bi].p, p->q4_cells[bi].p, map_bytes, cudaMemcpyHostToDevice, stream));
     p->metrics.h2d_metadata_bytes += map_bytes;
     cu(cudaMemsetAsync(dst, 0, size_t(cap)*2048, stream));
     dequantize_nvfp4_cells<<<(uint32_t) rows*2, 256, 0, stream>>>(packed,
             static_cast<uint16_t *>(dst), (uint32_t) rows, cap,
-            static_cast<const uint32_t *>(p->device_ptrs.p));
+                                                                  static_cast<const uint32_t *>(p->device_ptrs[bi].p));
     cu(cudaGetLastError());
 }
 
@@ -1982,7 +2485,7 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
             }
             p.resident_upto[layer] = first_cell;
         }
-        cu(cudaEventRecord(p.sync.ready, p.sync.stream));
+        cu(cudaEventRecord(p.sync.ready[0], p.sync.stream));
         return layer;
     }
     if (!p.layer_bufs_ready) throw std::logic_error("QSA layer buffers not allocated");
@@ -2009,7 +2512,7 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
             p.metrics.h2d_gather_row_bytes += size_t(rows)*p.cfg.row_bytes;
         }
     }
-    cu(cudaEventRecord(p.sync.ready, p.sync.stream));
+    cu(cudaEventRecord(p.sync.ready[0], p.sync.stream));
     return slot;
 }
 
@@ -2020,7 +2523,7 @@ void store::append_layer_rows(const void * kk, const void * vv, const int64_t * 
         throw std::invalid_argument("invalid QSA layer append");
     }
     const cudaStream_t s = stream ? stream : p.sync.stream;
-    cu(cudaStreamWaitEvent(s, p.sync.ready, 0));
+    cu(cudaStreamWaitEvent(s, p.sync.ready[0], 0));
     append_rows_kernel<<<(rows), 256, 0, s>>>(
         static_cast<const uint8_t *>(kk), static_cast<const uint8_t *>(vv), cells,
         p.active_layer_buf(), rows, p.cfg.cells);
@@ -2064,7 +2567,7 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
     if (union_off + size_t(p.cfg.tile_rows)*4 > p.device_ptr_bytes) {
         throw std::invalid_argument("QSA layer bitmap workspace exceeds buffers");
     }
-    auto * base = static_cast<uint8_t *>(p.device_ptrs.p);
+    auto * base = static_cast<uint8_t *>(p.device_ptrs[0].p);
     auto * bitmap = reinterpret_cast<uint32_t *>(base + bitmap_off);
     auto * invalid = reinterpret_cast<uint32_t *>(base + invalid_off);
     auto * prefix = reinterpret_cast<uint32_t *>(base + prefix_off);
@@ -2073,7 +2576,7 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
     cu(cudaMemsetAsync(bitmap, 0, (size_t(words)*4 + 4), s));
     mark_selected_cells<<<(unsigned int)((total + 255)/256), 256, 0, s>>>(ids, bitmap, invalid, total, p.cfg.cells);
     popcount_words<<<(words + 255)/256, 256, 0, s>>>(bitmap, prefix, words);
-    scan_word_prefix<<<1, 1, 0, s>>>(prefix, words);
+    scan_word_prefix_parallel<<<1, 256, 0, s>>>(prefix, words);
     if (mode & 1) {
         expand_bitmap<<<words, 1, 0, s>>>(bitmap, prefix, union_cells, words, cap);
         cu(cudaMemsetAsync(dst_f16, 0, size_t(cap)*2048, s));
@@ -2112,9 +2615,9 @@ void store::writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t
     if (!p.layer_bufs_ready || !cells) {
         throw std::invalid_argument("invalid QSA layer writeback");
     }
-    cu(cudaEventRecord(p.sync.done, stream));
-    p.pending = true;
-    cu(cudaStreamWaitEvent(p.sync.stream, p.sync.done, 0));
+    cu(cudaEventRecord(p.sync.done[0], stream));
+    p.tile_pending[0] = true;
+    cu(cudaStreamWaitEvent(p.sync.stream, p.sync.done[0], 0));
     const auto * dev = static_cast<const unsigned char *>(p.layer_bufs[p.layer_slot].p);
     const size_t chunk_rows = std::max<size_t>(1, p.stage_bytes / p.cfg.row_bytes);
     std::vector<uint32_t> cell_ids;
@@ -2143,7 +2646,7 @@ void store::writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t
         p.metrics.d2h_writeback_bytes += size_t(n)*p.cfg.row_bytes;
     }
     p.live = false;
-    cu(cudaEventRecord(p.sync.ready, p.sync.stream));
+    cu(cudaEventRecord(p.sync.ready[0], p.sync.stream));
 }
 
 void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
@@ -2162,7 +2665,7 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
     if (p.resident_active) { p.resident_upto[layer] = 0; p.host_upto[layer] = 0; }
     for (size_t b = first; b < first + p.blocks_per_layer; ++b) {
         const size_t s = p.hit(b);
-        if (s != impl::absent) p.slots[s] = {};
+        if (s != impl::absent) p.hot_free(s);
         p.directory[b].slot = impl::absent;
         ++p.directory[b].generation;
         if (p.cfg.nvme_path && *p.cfg.nvme_path) {
@@ -2246,7 +2749,7 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
         const size_t s = p.hit(b);
         if (s != impl::absent) {
             p.flush_slot(s); // exact bytes back to history before invalidation
-            p.slots[s] = {};
+            p.hot_free(s);
             ++p.metrics.evictions;
             ++p.metrics.ownership_invalidations;
         }
@@ -2337,7 +2840,7 @@ void store::seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0) {
         const size_t s = p.hit(b);
         if (s != impl::absent) {
             p.flush_slot(s);
-            p.slots[s] = {};
+            p.hot_free(s);
             ++p.metrics.evictions;
             ++p.metrics.ownership_invalidations;
         }
@@ -2402,7 +2905,7 @@ void store::write(uint32_t layer, uint32_t cell, const void * row) {
         }
         p.slots[s].generation = ++p.directory[b].generation;
         p.slots[s].dirty_rows |= 1ull << (cell % p.cfg.block_rows);
-        p.slots[s].last_use = ++p.epoch;
+        p.hot_touch(s);
         if (cell_state == 2) ++p.metrics.cell_reuses;
         cell_state = 1;
         p.cell_hash[cid] = hash;
@@ -2441,7 +2944,7 @@ void store::write_rows(uint32_t layer, const uint32_t * cells, const void * rows
         }
 
         auto * staged = static_cast<unsigned char *>(p.stage.p);
-        auto * offsets = static_cast<uint32_t *>(p.ptrs.p);
+        auto * offsets = static_cast<uint32_t *>(p.ptrs[0].p);
         const auto * src = static_cast<const unsigned char *>(rows);
         for (size_t i = 0; i < count; ++i) {
             const uint32_t cell = cells[order[i]];
@@ -2451,8 +2954,8 @@ void store::write_rows(uint32_t layer, const uint32_t * cells, const void * rows
 
         const size_t data_bytes = count*p.cfg.row_bytes;
         cu(cudaMemcpyAsync(p.device_write.p, staged, data_bytes, cudaMemcpyHostToDevice, p.sync.stream));
-        cu(cudaMemcpyAsync(p.device_ptrs.p, offsets, count*sizeof(uint32_t), cudaMemcpyHostToDevice, p.sync.stream));
-        auto * device_offsets = static_cast<const uint32_t *>(p.device_ptrs.p);
+        cu(cudaMemcpyAsync(p.device_ptrs[0].p, offsets, count*sizeof(uint32_t), cudaMemcpyHostToDevice, p.sync.stream));
+        auto * device_offsets = static_cast<const uint32_t *>(p.device_ptrs[0].p);
         auto * device_rows = static_cast<const unsigned char *>(p.device_write.p);
 
         for (size_t i = 0; i < count;) {
@@ -2498,8 +3001,7 @@ void store::write_rows(uint32_t layer, const uint32_t * cells, const void * rows
                 p.cell_hash[cid] = hash;
                 slot.dirty_rows |= 1ull << (cell % p.cfg.block_rows);
             }
-            slot.last_use = ++p.epoch;
-            slot.leased = false;
+        p.hot_unlease(s);
             i = end;
         }
         p.metrics.h2d_bytes += data_bytes;
@@ -2557,20 +3059,113 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
     }
     const auto gather_start = std::chrono::steady_clock::now();
     p.metrics.gather_calls += 1;
-    p.prepare();
+    const int bi = p.double_buf ? p.next_tile_buf : 0;
+    p.prepare_gather(bi);
     const auto gather_body_start = std::chrono::steady_clock::now();
     p.metrics.gather_prepare_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(gather_body_start - gather_start).count();
     p.record('G', layer, sorted_cells.data(), sorted_cells.size());
     auto * staged = static_cast<unsigned char *>(p.stage.p);
     auto * dev_staged = static_cast<unsigned char *>(p.device_stage.p);
-    auto ** ptr = static_cast<const unsigned char **>(p.ptrs.p);
+    auto ** ptr = static_cast<const unsigned char **>(p.ptrs[bi].p);
+    const size_t rows_bytes = mul(p.cfg.row_bytes, p.cfg.tile_rows);
+    const size_t cold_base = p.cfg.uva ? 0 : (p.stage_bytes - rows_bytes);
     size_t staged_bytes = 0;
     size_t cold_bytes = 0;
-    const size_t cold_base = p.metrics.gpu_hot_bytes;
+    bool used_stage = false;
+    bool need_pack = false;
+    size_t desc_cursor = 0;
+    const bool use_nvme = p.cfg.nvme_path && *p.cfg.nvme_path;
+    if (!use_nvme && !p.cfg.uva) p.ensure_history();
+    const bool can_gpu_split = p.split() && !p.cfg.uva && p.history_ram_pin.mapped &&
+                               p.scale_plane_pin.mapped && p.cfg.row_bytes == nvfp4_row_bytes;
+    const bool can_gpu_nvme_interleaved = use_nvme && !p.split() && !p.cfg.uva &&
+                                          p.history_ram_pin.mapped && (p.block_bytes % 4 == 0);
+    const bool can_gpu_host_direct = !use_nvme && !p.cfg.uva && p.history_host_pin.mapped &&
+                                     (p.block_bytes % 4 == 0);
+    p.gather_split_admits.clear();
+    p.gather_copy_admits.clear();
+    p.gather_copy_runs.clear();
+    p.gather_split_cold.clear();
+
+    auto ensure_stage_ready = [&]() {
+        if (!used_stage) {
+            if (p.stage_pending) {
+                cu(cudaEventSynchronize(p.sync.stage_done));
+                p.stage_pending = false;
+            }
+            used_stage = true;
+        }
+    };
+
+    // Helper to flush pending GPU-direct block admits (called at end of tile,
+    // or early before a dirty NVMe eviction that might reuse a RAM slot).
+    auto flush_gpu_admits = [&]() {
+        if (p.gather_split_admits.empty() && p.gather_copy_admits.empty()) return;
+        const auto copy_t0 = std::chrono::steady_clock::now();
+        if (!p.gather_split_admits.empty()) {
+            const uint32_t n_blk = uint32_t(p.gather_split_admits.size());
+            const size_t dbytes = size_t(n_blk)*sizeof(split_admit_desc);
+            void * h_desc = nullptr;
+            void * d_desc = nullptr;
+            if (p.gather_desc_bytes >= desc_cursor + dbytes) {
+                h_desc = static_cast<unsigned char *>(p.gather_desc_host[bi].p) + desc_cursor;
+                d_desc = static_cast<unsigned char *>(p.gather_desc_dev[bi].p) + desc_cursor;
+                desc_cursor += dbytes;
+            } else {
+                ensure_stage_ready();
+                const size_t off = (cold_bytes + desc_cursor + 15u) & ~size_t(15u);
+                h_desc = staged + cold_base + off;
+                d_desc = dev_staged + off;
+                desc_cursor = (off - cold_bytes) + dbytes;
+            }
+            std::memcpy(h_desc, p.gather_split_admits.data(), dbytes);
+            cu(cudaMemcpyAsync(d_desc, h_desc, dbytes, cudaMemcpyHostToDevice, p.sync.stream));
+            p.metrics.h2d_metadata_bytes += dbytes;
+            join_split_blocks_kernel<<<n_blk, 256, 0, p.sync.stream>>>(
+                    static_cast<const unsigned char *>(p.history_ram_pin.dev_ptr),
+                    static_cast<const unsigned char *>(p.scale_plane_pin.dev_ptr),
+                    static_cast<unsigned char *>(p.hot.p),
+                    static_cast<const split_admit_desc *>(d_desc),
+                    p.ram_stride, p.scale_block_bytes, p.block_bytes, n_blk);
+            cu(cudaGetLastError());
+            p.gather_split_admits.clear();
+        }
+        if (!p.gather_copy_admits.empty()) {
+            const uint32_t n_blk = uint32_t(p.gather_copy_admits.size());
+            const size_t dbytes = size_t(n_blk)*sizeof(copy_block_desc);
+            void * h_desc = nullptr;
+            void * d_desc = nullptr;
+            if (p.gather_desc_bytes >= desc_cursor + dbytes) {
+                h_desc = static_cast<unsigned char *>(p.gather_desc_host[bi].p) + desc_cursor;
+                d_desc = static_cast<unsigned char *>(p.gather_desc_dev[bi].p) + desc_cursor;
+                desc_cursor += dbytes;
+            } else {
+                ensure_stage_ready();
+                const size_t off = (cold_bytes + desc_cursor + 15u) & ~size_t(15u);
+                h_desc = staged + cold_base + off;
+                d_desc = dev_staged + off;
+                desc_cursor = (off - cold_bytes) + dbytes;
+            }
+            std::memcpy(h_desc, p.gather_copy_admits.data(), dbytes);
+            cu(cudaMemcpyAsync(d_desc, h_desc, dbytes, cudaMemcpyHostToDevice, p.sync.stream));
+            p.metrics.h2d_metadata_bytes += dbytes;
+            const unsigned char * src_base = use_nvme
+                    ? static_cast<const unsigned char *>(p.history_ram_pin.dev_ptr)
+                    : static_cast<const unsigned char *>(p.history_host_pin.dev_ptr);
+            copy_blocks_kernel<<<n_blk, 256, 0, p.sync.stream>>>(
+                    src_base, static_cast<unsigned char *>(p.hot.p),
+                    static_cast<const copy_block_desc *>(d_desc), p.block_bytes, n_blk);
+            cu(cudaGetLastError());
+            p.gather_copy_admits.clear();
+        }
+        p.metrics.block_copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - copy_t0).count();
+    };
+
     try {
         // Protect all hits before admitting any misses for this tile.
         for (const auto cell : sorted_cells) {
-            if (const size_t s = p.hit(p.id(layer, cell)); s != impl::absent) p.slots[s].leased = true;
+            if (const size_t s = p.hit(p.id(layer, cell)); s != impl::absent) p.hot_lease(s);
         }
         for (size_t i = 0; i < sorted_cells.size();) {
             const size_t b = p.id(layer, sorted_cells[i]);
@@ -2579,21 +3174,48 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
             size_t s = p.hit(b);
             if (s != impl::absent) {
                 ++p.metrics.block_hits;
-                p.slots[s].last_use = ++p.epoch;
+                p.hot_touch(s);
             } else {
                 ++p.metrics.block_misses;
                 if (end - i >= p.cfg.admit_rows && p.cfg.admit_rows) {
+                    // If admit will flush a dirty victim back to NVMe RAM history,
+                    // launch any queued GPU-direct reads of history_ram first so
+                    // flush_slot's stream sync drains them before RAM slot reuse.
+                    if (use_nvme && p.hot_free_head == impl::nil && p.hot_lru_tail != impl::nil &&
+                        p.slots[p.hot_lru_tail].dirty_rows != 0) {
+                        flush_gpu_admits();
+                    }
                     const auto admit_t0 = std::chrono::steady_clock::now();
                     s = p.admit(b);
                     p.metrics.admit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - admit_t0).count();
                     if (s != impl::absent) {
                         const auto copy_t0 = std::chrono::steady_clock::now();
+                        auto & blk = p.directory[b];
+                        const bool ram_hit = use_nvme && blk.history_slot != impl::absent &&
+                                             p.history_slots[blk.history_slot].block_id == b;
                         if (p.cfg.uva) {
-                            cu(cudaMemcpyAsync(p.slot_ptr(s), p.host_ptr(b), p.block_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+                            p.gather_copy_runs.push_back({p.host_ptr(b), s});
+                        } else if (can_gpu_split && ram_hit) {
+                            p.lru_touch(uint32_t(blk.history_slot));
+                            ++p.metrics.ram_history_hits;
+                            p.gather_split_admits.push_back({uint32_t(s), uint32_t(blk.history_slot), uint32_t(b), 0});
+                        } else if (can_gpu_nvme_interleaved && ram_hit) {
+                            p.lru_touch(uint32_t(blk.history_slot));
+                            ++p.metrics.ram_history_hits;
+                            p.gather_copy_admits.push_back({uint64_t(blk.history_slot)*p.ram_stride, uint32_t(s), 0});
+                        } else if (can_gpu_host_direct) {
+                            p.gather_copy_admits.push_back({uint64_t(b)*p.block_bytes, uint32_t(s), 0});
+                        } else if (use_nvme && !p.split() && p.history_ram_pin.registered && ram_hit) {
+                            p.lru_touch(uint32_t(blk.history_slot));
+                            ++p.metrics.ram_history_hits;
+                            p.gather_copy_runs.push_back({p.history_ptr(blk.history_slot), s});
+                        } else if (!use_nvme && p.history_host_pin.registered) {
+                            p.gather_copy_runs.push_back({p.host_ptr(b), s});
                         } else {
+                            ensure_stage_ready();
                             p.read_history(b, 0, staged + staged_bytes, p.block_bytes);
-                            cu(cudaMemcpyAsync(p.slot_ptr(s), staged + staged_bytes, p.block_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+                            p.gather_copy_runs.push_back({staged + staged_bytes, s});
                             staged_bytes += p.block_bytes;
                         }
                         p.metrics.block_copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2607,27 +3229,113 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
                 const size_t off = p.offset(sorted_cells[i]);
                 if (s != impl::absent) {
                     ptr[i] = p.slot_ptr(s) + off;
+                    need_pack = true;
                 } else if (p.cfg.uva) {
                     ptr[i] = (p.ensure_history(), p.host_uva) + b*p.block_bytes + off;
                     p.metrics.uva_bytes += p.cfg.row_bytes;
+                    need_pack = true;
+                } else if (can_gpu_split && p.directory[b].history_slot != impl::absent &&
+                           p.history_slots[p.directory[b].history_slot].block_id == b) {
+                    const uint32_t hs = uint32_t(p.directory[b].history_slot);
+                    p.lru_touch(hs);
+                    ++p.metrics.ram_history_hits;
+                    p.gather_split_cold.push_back({uint32_t(i), hs, uint32_t(b), uint32_t(sorted_cells[i] % p.cfg.block_rows)});
+                    ptr[i] = nullptr;
+                    p.metrics.h2d_bytes += p.cfg.row_bytes;
+                    p.metrics.h2d_gather_row_bytes += p.cfg.row_bytes;
+                } else if (can_gpu_nvme_interleaved && p.directory[b].history_slot != impl::absent &&
+                           p.history_slots[p.directory[b].history_slot].block_id == b) {
+                    const uint32_t hs = uint32_t(p.directory[b].history_slot);
+                    p.lru_touch(hs);
+                    ++p.metrics.ram_history_hits;
+                    ptr[i] = static_cast<const unsigned char *>(p.history_ram_pin.dev_ptr) + size_t(hs)*p.ram_stride + off;
+                    p.metrics.h2d_bytes += p.cfg.row_bytes;
+                    p.metrics.h2d_gather_row_bytes += p.cfg.row_bytes;
+                    need_pack = true;
+                } else if (can_gpu_host_direct) {
+                    ptr[i] = static_cast<const unsigned char *>(p.history_host_pin.dev_ptr) + b*p.block_bytes + off;
+                    p.metrics.h2d_bytes += p.cfg.row_bytes;
+                    p.metrics.h2d_gather_row_bytes += p.cfg.row_bytes;
+                    need_pack = true;
                 } else {
+                    ensure_stage_ready();
                     p.read_history(b, off, staged + cold_base + cold_bytes, p.cfg.row_bytes);
                     ptr[i] = dev_staged + cold_bytes;
                     cold_bytes += p.cfg.row_bytes;
+                    need_pack = true;
                 }
             }
         }
+        // Issue coalesced H2D runs for any fallback admitted blocks.
+        if (!p.gather_copy_runs.empty()) {
+            const auto copy_t0 = std::chrono::steady_clock::now();
+            for (size_t r = 0; r < p.gather_copy_runs.size(); ) {
+                const unsigned char * run_src = p.gather_copy_runs[r].src;
+                const size_t run_slot = p.gather_copy_runs[r].dst_slot;
+                size_t run_end = r + 1;
+                while (run_end < p.gather_copy_runs.size() &&
+                       p.gather_copy_runs[run_end].dst_slot == run_slot + (run_end - r) &&
+                       p.gather_copy_runs[run_end].src == run_src + (run_end - r)*p.block_bytes) {
+                    ++run_end;
+                }
+                cu(cudaMemcpyAsync(p.slot_ptr(run_slot), run_src, (run_end - r)*p.block_bytes,
+                                   cudaMemcpyHostToDevice, p.sync.stream));
+                r = run_end;
+            }
+            p.metrics.block_copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - copy_t0).count();
+        }
+        // Launch GPU-direct block join / copy kernels for pinned-mapped admits.
+        flush_gpu_admits();
         if (cold_bytes) {
             cu(cudaMemcpyAsync(dev_staged, staged + cold_base, cold_bytes, cudaMemcpyHostToDevice, p.sync.stream));
             p.metrics.h2d_bytes += cold_bytes;
             p.metrics.h2d_gather_row_bytes += cold_bytes;
         }
-        cu(cudaMemcpyAsync(p.device_ptrs.p, p.ptrs.p, sorted_cells.size()*sizeof(void *), cudaMemcpyHostToDevice, p.sync.stream));
-        p.metrics.h2d_metadata_bytes += sorted_cells.size()*sizeof(void *);
-        pack<<<(sorted_cells.size() + 3)/4, 128, 0, p.sync.stream>>>(static_cast<const unsigned char * const *>(p.device_ptrs.p),
-            static_cast<unsigned char *>(p.packed.p), p.cfg.row_bytes, sorted_cells.size());
-        cu(cudaGetLastError());
-        cu(cudaEventRecord(p.sync.ready, p.sync.stream));
+        if (need_pack) {
+            cu(cudaMemcpyAsync(p.device_ptrs[bi].p, p.ptrs[bi].p, sorted_cells.size()*sizeof(void *), cudaMemcpyHostToDevice, p.sync.stream));
+            p.metrics.h2d_metadata_bytes += sorted_cells.size()*sizeof(void *);
+            pack<<<(sorted_cells.size() + 3)/4, 128, 0, p.sync.stream>>>(
+                    static_cast<const unsigned char * const *>(p.device_ptrs[bi].p),
+                    static_cast<unsigned char *>(p.packed[bi].p), p.cfg.row_bytes, sorted_cells.size());
+            cu(cudaGetLastError());
+        }
+        if (!p.gather_split_cold.empty()) {
+            const uint32_t n_rows = uint32_t(p.gather_split_cold.size());
+            const size_t dbytes = size_t(n_rows)*sizeof(split_row_desc);
+            void * h_desc = nullptr;
+            void * d_desc = nullptr;
+            if (p.gather_desc_bytes >= desc_cursor + dbytes) {
+                h_desc = static_cast<unsigned char *>(p.gather_desc_host[bi].p) + desc_cursor;
+                d_desc = static_cast<unsigned char *>(p.gather_desc_dev[bi].p) + desc_cursor;
+                desc_cursor += dbytes;
+            } else {
+                ensure_stage_ready();
+                const size_t off = (cold_bytes + desc_cursor + 15u) & ~size_t(15u);
+                h_desc = staged + cold_base + off;
+                d_desc = dev_staged + off;
+                desc_cursor = (off - cold_bytes) + dbytes;
+            }
+            std::memcpy(h_desc, p.gather_split_cold.data(), dbytes);
+            cu(cudaMemcpyAsync(d_desc, h_desc, dbytes, cudaMemcpyHostToDevice, p.sync.stream));
+            p.metrics.h2d_metadata_bytes += dbytes;
+            pack_split_rows_kernel<<<(n_rows + 3u)/4u, 128, 0, p.sync.stream>>>(
+                    static_cast<const unsigned char *>(p.history_ram_pin.dev_ptr),
+                    static_cast<const unsigned char *>(p.scale_plane_pin.dev_ptr),
+                    static_cast<unsigned char *>(p.packed[bi].p),
+                    static_cast<const split_row_desc *>(d_desc),
+                    p.ram_stride, p.scale_block_bytes, n_rows);
+            cu(cudaGetLastError());
+        }
+        cu(cudaEventRecord(p.sync.pack_done[bi], p.sync.stream));
+        p.pack_pending[bi] = true;
+        if (used_stage) {
+            cu(cudaEventRecord(p.sync.stage_done, p.sync.stream));
+            p.stage_pending = true;
+        }
+        cu(cudaEventRecord(p.sync.ready[bi], p.sync.stream));
+        p.active_tile_buf = bi;
+        p.next_tile_buf = p.double_buf ? (bi ^ 1) : 0;
         p.metrics.gather_body_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - gather_body_start).count();
         p.live = true;
@@ -2665,12 +3373,12 @@ void store::select_union_cuda(const int32_t * ids, size_t count, uint32_t cells,
     p.prepare();
     const auto start = std::chrono::steady_clock::now();
     const size_t bytes = count*sizeof(int32_t);
-    cu(cudaMemcpyAsync(p.ptrs.p, ids, bytes, cudaMemcpyDeviceToHost, stream));
+    cu(cudaMemcpyAsync(p.ptrs[0].p, ids, bytes, cudaMemcpyDeviceToHost, stream));
     p.sync_stream(stream);
     p.metrics.d2h_selector_bytes += bytes;
     p.metrics.selector_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - start).count();
-    const auto * host_ids = static_cast<const int32_t *>(p.ptrs.p);
+    const auto * host_ids = static_cast<const int32_t *>(p.ptrs[0].p);
     selected.clear();
     selected.reserve(std::min<size_t>(cells, count));
     for (size_t i = 0; i < count; ++i) {
@@ -2695,42 +3403,84 @@ void store::select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t
     if (!ids || !count || !cells || cells > p.cfg.cells || count > UINT32_MAX) {
         throw std::invalid_argument("invalid QSA device selector list");
     }
-    p.prepare();
+    if (p.cfg.direct) throw std::logic_error("host paging is unavailable for direct NVFP4");
+    cu(cudaSetDevice(p.device));
+    if (p.failed) throw std::runtime_error("QSA host store failed");
+    if (p.live) throw std::logic_error("QSA host tile still leased");
+    if (!p.resident_flushing && p.resident_flush_hook && p.resident_dirty()) p.resident_flush_hook();
     const size_t words = (size_t(cells) + 31)/32;
-    const size_t bytes = (words + 1)*sizeof(uint32_t);
-    if (bytes > p.selector_bytes || bytes > p.device_ptr_bytes) throw std::invalid_argument("QSA selector bitmap exceeds workspace");
-    auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
-    auto * invalid = bitmap + words;
+    const size_t work_bytes = (2*words + 2 + size_t(p.cfg.tile_rows))*sizeof(uint32_t);
+    if (work_bytes > p.sel_dev_bytes) throw std::invalid_argument("QSA selector bitmap exceeds workspace");
+    const int sbi = p.double_buf ? p.sel_next_buf : 0;
+    if (p.double_buf) p.sel_next_buf = sbi ^ 1;
+    if (p.sel_pending[sbi]) {
+        cu(cudaEventSynchronize(p.sel_done[sbi]));
+        p.sel_pending[sbi] = false;
+    }
+    // Layout in sel_dev[sbi]:
+    //   [0 .. words-1]                         bitmap
+    //   [words .. 2*words]                     prefix (prefix[words] == total_count)
+    //   [2*words + 1]                          invalid flag
+    //   [2*words + 2 .. 2*words + 1 + tile]    compacted sorted union_cells
+    // Placing total_count, invalid, and union_cells contiguously lets a single
+    // async D2H copy + cudaEventSynchronize retrieve the compacted result.
+    auto * ws = static_cast<uint32_t *>(p.sel_dev[sbi].p);
+    auto * bitmap = ws;
+    auto * prefix = ws + words;
+    auto * invalid = prefix + words + 1;
+    auto * union_cells = invalid + 1;
+    const cudaStream_t sel_s = p.sel_stream ? p.sel_stream : stream;
     const auto t_launch0 = std::chrono::steady_clock::now();
-    cu(cudaMemsetAsync(bitmap, 0, bytes, stream));
-    mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, count, cells);
+    if (p.sel_stream && stream != p.sel_stream) {
+        cu(cudaEventRecord(p.sel_in_ready[sbi], stream));
+        cu(cudaStreamWaitEvent(sel_s, p.sel_in_ready[sbi], 0));
+    }
+    cu(cudaMemsetAsync(bitmap, 0, (2*words + 2)*sizeof(uint32_t), sel_s));
+    mark_selected_cells<<<(count + 255)/256, 256, 0, sel_s>>>(ids, bitmap, invalid, count, cells);
+    popcount_words<<<(uint32_t(words) + 255u)/256u, 256, 0, sel_s>>>(bitmap, prefix, uint32_t(words));
+    scan_word_prefix_parallel<<<1, 256, 0, sel_s>>>(prefix, uint32_t(words));
+    expand_bitmap_bounded<<<(uint32_t(words) + 255u)/256u, 256, 0, sel_s>>>(
+            bitmap, prefix, union_cells, uint32_t(words), p.cfg.tile_rows);
     cu(cudaGetLastError());
+    const size_t max_possible = std::min<size_t>(std::min<size_t>(size_t(cells), count), size_t(p.cfg.tile_rows));
+    const bool one_shot = p.sel_host[sbi].p && max_possible <= size_t(p.sel_host_cap);
+    uint32_t * host_buf = p.sel_host[sbi].p ? static_cast<uint32_t *>(p.sel_host[sbi].p) : nullptr;
+    uint32_t stack_meta[2] = {0, 0};
+    const size_t first_copy_bytes = one_shot ? (2 + max_possible)*sizeof(uint32_t) : 2*sizeof(uint32_t);
+    void * first_dst = host_buf ? static_cast<void *>(host_buf) : static_cast<void *>(stack_meta);
     const auto start = std::chrono::steady_clock::now();
     p.metrics.selector_launch_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(start - t_launch0).count();
-    cu(cudaMemcpyAsync(p.ptrs.p, bitmap, bytes, cudaMemcpyDeviceToHost, stream));
-    p.sync_stream(stream);
+    cu(cudaMemcpyAsync(first_dst, prefix + words, first_copy_bytes, cudaMemcpyDeviceToHost, sel_s));
+    cu(cudaEventRecord(p.sel_done[sbi], sel_s));
+    cu(cudaEventSynchronize(p.sel_done[sbi]));
     const auto t_wait = std::chrono::steady_clock::now();
-    p.metrics.selector_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_wait - start).count();
-    p.metrics.d2h_selector_bytes += bytes;
-    p.metrics.selector_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            t_wait - start).count();
-    const auto * host_words = static_cast<const uint32_t *>(p.ptrs.p);
-    if (host_words[words]) throw std::out_of_range("QSA selector cell exceeds active context");
-    selected.clear();
-    selected.reserve(std::min<size_t>(cells, count));
-    for (uint32_t cell = 0; cell < cells;) {
-        const uint32_t word = host_words[cell/32];
-        uint32_t bits = word & (UINT32_MAX << (cell%32));
-        if (!bits) {
-            cell = (cell/32 + 1)*32;
-            continue;
+    const auto wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_wait - start).count();
+    p.metrics.selector_wait_ns += wait_ns;
+    p.metrics.sync_wait_ns += wait_ns;
+    p.metrics.d2h_selector_bytes += first_copy_bytes;
+    p.metrics.selector_ns += wait_ns;
+    const uint32_t total_count = host_buf ? host_buf[0] : stack_meta[0];
+    const uint32_t invalid_flag = host_buf ? host_buf[1] : stack_meta[1];
+    if (invalid_flag) throw std::out_of_range("QSA selector cell exceeds active context");
+    if (total_count > p.cfg.tile_rows) throw std::invalid_argument("QSA selector union exceeds tile workspace");
+    selected.resize(total_count);
+    if (total_count > 0) {
+        if (one_shot) {
+            std::memcpy(selected.data(), host_buf + 2, size_t(total_count)*sizeof(uint32_t));
+        } else {
+            const size_t list_bytes = size_t(total_count)*sizeof(uint32_t);
+            const auto t_list0 = std::chrono::steady_clock::now();
+            cu(cudaMemcpyAsync(selected.data(), union_cells, list_bytes, cudaMemcpyDeviceToHost, sel_s));
+            cu(cudaEventRecord(p.sel_done[sbi], sel_s));
+            cu(cudaEventSynchronize(p.sel_done[sbi]));
+            const auto list_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t_list0).count();
+            p.metrics.selector_wait_ns += list_ns;
+            p.metrics.sync_wait_ns += list_ns;
+            p.metrics.selector_ns += list_ns;
+            p.metrics.d2h_selector_bytes += list_bytes;
         }
-        const uint32_t bit = (uint32_t) qsa_ctz(bits);
-        cell = (cell/32)*32 + bit;
-        if (cell >= cells) break;
-        selected.push_back(cell++);
     }
-    if (selected.size() > p.cfg.tile_rows) throw std::invalid_argument("QSA selector union exceeds tile workspace");
     p.metrics.selector_scan_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - t_wait).count();
 }
@@ -2774,7 +3524,7 @@ void store::build_compact_mask_cuda(const int32_t * ids, size_t stride, size_t w
         host_ids = p.sel_cache_host_ids.data();
     } else {
         select_union_cuda(ids, stride*width, cells, stream, selected);
-        host_ids = static_cast<const int32_t *>(p.ptrs.p);
+        host_ids = static_cast<const int32_t *>(p.ptrs[0].p);
     }
     if (selected.size() > cap) throw std::invalid_argument("QSA compact mask capacity exceeded");
     auto * host_mask = static_cast<uint16_t *>(p.stage.p);
@@ -2804,14 +3554,14 @@ void store::build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, s
             bytes > p.device_ptr_bytes || cap > p.cfg.tile_rows) {
         throw std::invalid_argument("invalid QSA compact bitmap mask output");
     }
-    auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
+    auto * bitmap = static_cast<uint32_t *>(p.device_ptrs[p.active_tile_buf].p);
     auto * invalid = bitmap + words;
     auto * prefix = bitmap + words + 1;
     const size_t total = stride*width;
     cu(cudaMemsetAsync(bitmap, 0, bytes, stream));
     mark_selected_cells<<<(total + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, total, cells);
     popcount_words<<<(uint32_t(words) + 255)/256, 256, 0, stream>>>(bitmap, prefix, (uint32_t) words);
-    scan_word_prefix<<<1, 1, 0, stream>>>(prefix, (uint32_t) words);
+    scan_word_prefix_parallel<<<1, 256, 0, stream>>>(prefix, (uint32_t) words);
     auto * mask = reinterpret_cast<uint16_t *>(dst);
     const size_t values = size_t(cap)*width;
     fill_half<<<(values + 255)/256, 256, 0, stream>>>(mask, values, 0xfc00);
@@ -2877,7 +3627,7 @@ void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated
 
     p.sync.allocate();
     p.directory.assign(blocks, {});
-    p.slots.assign(target_hot_blocks, {});
+    p.hot_init(target_hot_blocks);
     p.cell_state.assign(mul(p.cfg.cells, p.cfg.layers), 0);
     p.cell_hash.assign(mul(p.cfg.cells, p.cfg.layers), 0);
     for (uint32_t l = 0; l < p.cfg.layers; ++l) {
@@ -2965,11 +3715,11 @@ void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated
     p.stage_bytes = add(rows_bytes, std::min(gpu_hot_bytes, max_tile_stage_bytes));
 
     p.stage.allocate(p.stage_bytes);
-    p.ptrs.allocate(p.ptr_bytes);
-    p.q4_cells.allocate(mul(p.cfg.tile_rows, sizeof(uint32_t)));
+    p.ptrs[0].allocate(p.ptr_bytes);
+    p.q4_cells[0].allocate(mul(p.cfg.tile_rows, sizeof(uint32_t)));
     p.writeback.allocate(p.block_bytes);
     p.hot.allocate(gpu_hot_bytes);
-    p.packed.allocate(rows_bytes);
+    p.packed[0].allocate(rows_bytes);
     p.device_stage.allocate(rows_bytes);
     p.device_write.allocate(write_bytes);
 
@@ -2983,6 +3733,7 @@ void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated
     p.metrics.direct_vmm = false;
     p.metrics.overflowed = true;
     p.metrics.gpu_work_bytes = add(add(add(rows_bytes, p.device_ptr_bytes), write_bytes), rows_bytes);
+    p.init_selector_and_double_buf(rows_bytes);
 
     p.gather_dispatch.graph_safe = false;
     p.quantize_dispatch.graph_safe = false;
@@ -3034,7 +3785,7 @@ void store::gather_direct(uint32_t layer, const int32_t * ids, size_t count, uin
     auto * base = p.direct_layer(layer);
     const uint32_t words = (cells + 31)/32;
     if (!compact) {
-        auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
+        auto * bitmap = static_cast<uint32_t *>(p.device_ptrs[0].p);
         cu(cudaMemsetAsync(bitmap, 0, (words + 1)*sizeof(uint32_t), stream));
         mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, bitmap + words, count, cells);
 #if QSA_HAS_CUDA_DRIVER_VMM
@@ -3045,7 +3796,7 @@ void store::gather_direct(uint32_t layer, const int32_t * ids, size_t count, uin
         cu(cudaGetLastError());
         return;
     }
-    auto * ws = static_cast<uint32_t *>(p.device_ptrs.p);
+    auto * ws = static_cast<uint32_t *>(p.device_ptrs[0].p);
     auto * bitmap = ws;
     auto * invalid = bitmap + words;
     auto * prefix = invalid + 1;
@@ -3053,7 +3804,7 @@ void store::gather_direct(uint32_t layer, const int32_t * ids, size_t count, uin
     cu(cudaMemsetAsync(bitmap, 0, (2*words + 2)*sizeof(uint32_t), stream));
     mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, count, cells);
     popcount_words<<<(words + 255)/256, 256, 0, stream>>>(bitmap, prefix, words);
-    scan_word_prefix<<<1, 1, 0, stream>>>(prefix, words);
+    scan_word_prefix_parallel<<<1, 256, 0, stream>>>(prefix, words);
     expand_bitmap<<<words, 1, 0, stream>>>(bitmap, prefix, union_cells, words, cap);
     dequantize_nvfp4_cells<<<cap*2, 256, 0, stream>>>(
         base, static_cast<uint16_t *>(dst), cap, cap, nullptr, union_cells, cells, nullptr, prefix + words, invalid);
