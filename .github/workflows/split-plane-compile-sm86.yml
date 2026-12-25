@@ -51,10 +51,23 @@ jobs:
           echo "CUDA_PATH=$env:CUDA_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           echo "CUDA_PATH_V13_5=$env:CUDA_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+      # ccache from Chocolatey plus a cached ccache directory, the same way
+      # betelgeuse-release.yml does it on Windows. ggml-org/ccache-action
+      # needs unzip, which the windows-2022 image's Git shell lacks.
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          choco install ccache --yes --no-progress
+          echo "CCACHE_DIR=${{ runner.temp }}\ccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CCACHE_MAXSIZE=2G" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache ccache directory
+        uses: actions/cache@v4
         with:
-          key: split-plane-windows-2022-cuda-13.5-sm86
+          path: ${{ runner.temp }}\ccache
+          key: split-plane-windows-2022-cuda-13.5-sm86-${{ github.sha }}
+          restore-keys: |
+            split-plane-windows-2022-cuda-13.5-sm86-
 
       - name: Install Ninja
         run: choco install ninja --yes
