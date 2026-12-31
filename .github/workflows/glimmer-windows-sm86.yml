@@ -115,9 +115,17 @@ jobs:
           foreach ($pattern in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
             Get-ChildItem "$env:CUDA_ROOT\bin","$env:CUDA_ROOT\bin\x64" -Filter $pattern -ErrorAction SilentlyContinue | Copy-Item -Destination $out
           }
+          # bel-server links OpenSSL (LLAMA_OPENSSL) as DLLs.
+          Get-ChildItem 'C:\Program Files\OpenSSL\bin' -Filter 'lib*-3-x64.dll' | Copy-Item -Destination $out
           Copy-Item "$env:BASINKV_DIR/LICENSE" "$out\LICENSE.BasinKV"
           git rev-parse HEAD | Out-File "$out\COMMIT.txt" -Encoding ascii
           Get-ChildItem $out | Format-Table Name, Length
+
+      - name: List bel-server DLL imports
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          dumpbin /dependents artifact\bel-server.exe
 
       # No GPU here: this only shows that the exe starts and its DLLs resolve.
       - name: Start bel-server --version
