@@ -1,7 +1,6 @@
 #pragma once
 #include "zip_verify.cuh"
-#include <sys/mman.h>
-#include <unistd.h>
+#include "../os_compat.h"
 #include <map>
 
 namespace g04 {
@@ -127,10 +126,10 @@ static struct g04_workspace {
 } gws;
 
 static bool g04_place(projection & w, ggml_tensor & t, const u32 * device, size_t bytes) {
-    const size_t page = sysconf(_SC_PAGESIZE);
+    const size_t page = glimmer_os::page_size();
     uintptr_t start = (uintptr_t(t.data) + page - 1) & ~(page - 1);
     uintptr_t end = (uintptr_t(t.data) + ggml_nbytes(&t)) & ~(page - 1);
-    if (end > start) GGML_ASSERT(madvise((void *) start, end - start, MADV_DONTNEED) == 0);
+    if (end > start) GGML_ASSERT(glimmer_os::drop_pages((void *) start, end - start) == 0);
     int layer;
     char name[48] = {};
     if (sscanf(t.name, "blk.%d.%47s", &layer, name) != 2) return false;

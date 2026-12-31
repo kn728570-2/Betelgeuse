@@ -1,0 +1,135 @@
+name: Glimmer compile (Windows CUDA, sm_86)
+
+# Compile only. GitHub-hosted runners have no GPU, so nothing here loads a
+# model. The binaries go up as an artifact to run on the RTX 3060 box.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [glimmer-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: glimmer-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: "13.5"
+  CUDA_ROOT: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5
+  BASINKV_REPO: https://github.com/zellige-ai/basinkv
+  BASINKV_SHA: b57cbb9e32d259c71356d2ab4ae47db08f2a8854
+
+jobs:
+  compile:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Cache CUDA toolkit
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5
+          key: cuda-13.5-x64-${{ hashFiles('.github/actions/windows-setup-cuda/action.yml') }}
+
+      - name: Install CUDA 13.5 (cache miss)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "13.5"
+          cuda_arch: x64
+
+      - name: Use cached CUDA 13.5 (cache hit)
+        if: steps.cuda-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          echo "$env:CUDA_ROOT\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "CUDA_PATH=$env:CUDA_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CUDA_PATH_V13_5=$env:CUDA_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # The Glimmer CMake file checks the SHA-256 of three BasinKV files, so keep LF line endings.
+      - name: Check out BasinKV b57cbb9
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'basinkv'
+          git clone --no-checkout -c core.autocrlf=false $env:BASINKV_REPO $dir
+          if ($LASTEXITCODE) { exit 1 }
+          git -C $dir checkout --detach $env:BASINKV_SHA
+          if ($LASTEXITCODE) { exit 1 }
+          git -C $dir rev-parse HEAD
+          echo "BASINKV_DIR=$($dir -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          choco install ccache --yes --no-progress
+          echo "CCACHE_DIR=${{ runner.temp }}\ccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CCACHE_MAXSIZE=2G" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache ccache directory
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ccache
+          key: glimmer-windows-2022-cuda-13.5-sm86-${{ github.sha }}
+          restore-keys: |
+            glimmer-windows-2022-cuda-13.5-sm86-
+
+      - name: Install Ninja
+        run: choco install ninja --yes
+
+      # Static libraries: Glimmer calls internal llama and ggml-cuda symbols that the DLLs do not export.
+      - name: Configure (sm_86 only, Glimmer on)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DBUILD_SHARED_LIBS=OFF ^
+            -DGGML_CUDA=ON ^
+            -DGGML_CUDA_ARCHITECTURES=86 ^
+            -DCMAKE_CUDA_ARCHITECTURES=86 ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CCACHE=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DGGML_CUDA_CCCL_VERSION=v3.3.4 ^
+            -DBEL_GLIMMER_BASINKV=%BASINKV_DIR%
+
+      - name: Compile bel-server with Glimmer
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake --build build --config Release --parallel %NUMBER_OF_PROCESSORS% --target bel-server -- -k 0
+
+      - name: Collect binaries and CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          $out = "artifact"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Get-ChildItem build\bin -Include *.exe,*.dll -Recurse | Copy-Item -Destination $out
+          foreach ($pattern in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
+            Get-ChildItem "$env:CUDA_ROOT\bin","$env:CUDA_ROOT\bin\x64" -Filter $pattern -ErrorAction SilentlyContinue | Copy-Item -Destination $out
+          }
+          Copy-Item "$env:BASINKV_DIR/LICENSE" "$out\LICENSE.BasinKV"
+          git rev-parse HEAD | Out-File "$out\COMMIT.txt" -Encoding ascii
+          Get-ChildItem $out | Format-Table Name, Length
+
+      # No GPU here: this only shows that the exe starts and its DLLs resolve.
+      - name: Start bel-server --version
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          & .\artifact\bel-server.exe --version
+          "exit code $LASTEXITCODE"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bel-server-glimmer-win-x64-cuda13.5-sm86-${{ github.sha }}
+          path: artifact
+          retention-days: 30

@@ -7,7 +7,7 @@
 #include "g06/basin.cuh"
 #include "g10/iq3_spill.cuh"
 #include "ggml-backend.h"
-#include <sys/mman.h>
+#include "os_compat.h"
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
@@ -16,7 +16,6 @@
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
-#include <sys/stat.h>
 
 using namespace g02e;
 using namespace g03;
@@ -91,8 +90,7 @@ namespace {
 std::mutex workspace_mutex;
 
 void check_file(const std::string & path, int64_t bytes, const char * description) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) || st.st_size != bytes) {
+    if (glimmer_os::file_size(path) != bytes) {
         throw std::runtime_error(std::string("expected ") + description + ": " + path);
     }
 }
@@ -367,12 +365,12 @@ struct glimmer_engine::impl {
         else check_file(path, 14381453504LL, "Muse Glimmer 1.5 30B FQ4-G256");
         bool mix = false;
         if (df) {
-            struct stat st{};
-            const bool exists = stat(draft.c_str(), &st) == 0;
-            mix = exists && st.st_size == 1109625280;
-            const bool edge_q3 = mode == "agent" && exists && st.st_size == 1190615488;
+            const int64_t draft_bytes = glimmer_os::file_size(draft);
+            const bool exists = draft_bytes >= 0;
+            mix = exists && draft_bytes == 1109625280;
+            const bool edge_q3 = mode == "agent" && exists && draft_bytes == 1190615488;
             if (iq3) {
-                if (!exists || st.st_size < 50 * 1024 * 1024) throw std::runtime_error("invalid DFlash draft for IQ3 target");
+                if (!exists || draft_bytes < 50 * 1024 * 1024) throw std::runtime_error("invalid DFlash draft for IQ3 target");
             } else if (!mix && !edge_q3) check_file(draft, 1337020864, "--glimmer-draft (43224/mix, or 32223 for agent)");
             draft_name = std::filesystem::path(draft).filename().string();
         }
@@ -395,24 +393,21 @@ struct glimmer_engine::impl {
         if (!iq3 && free_b < (11600 + cfg.vram_reserve_mib) * mib) {
             throw std::runtime_error("not enough GPU memory for the image projector: use --no-mmproj-offload");
         }
-        if (!iq3) { std::ifstream info("/proc/meminfo");
-        std::string line;
-        while (std::getline(info, line)) {
-            long available;
-            if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
+        if (!iq3) {
+            const long long available = glimmer_os::mem_available_kib();
+            if (available >= 0) {
                 const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
                 if (available / 1024. < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
-                break;
             }
-        } }
+        }
         if (iq3) {
             auto env_i64 = [](const char * k, long long dflt) { const char * v = getenv(k); return v ? atoll(v) : dflt; };
             const double headroom_mib = double(env_i64("G10_HEADROOM_MIB", 256));
             const double compute_mib = double(env_i64("G10_COMPUTE_MIB", 256));
             double draft_reserve_mib = 0;
             if (df) {
-                struct stat st {};
-                if (stat(draft.c_str(), &st) == 0) draft_reserve_mib = st.st_size / mib + 160;
+                const int64_t draft_bytes = glimmer_os::file_size(draft);
+                if (draft_bytes >= 0) draft_reserve_mib = draft_bytes / mib + 160;
             }
             const double basin_gpu_mib = cold ? (104.0 + 125.0 * std::min(capacity, 1048576) / 1048576.0 + 16.0) : 0;
             const double budget_mib = free_b / mib - headroom_mib - draft_reserve_mib - basin_gpu_mib -
@@ -483,22 +478,17 @@ struct glimmer_engine::impl {
             iq3_resident_bytes = resident;
             iq3_ubatch = (int) env_i64("G10_UBATCH", (cold && capacity >= 1048576) ? 256 : 512);
             {
-                std::ifstream info("/proc/meminfo");
-                std::string line;
-                while (std::getline(info, line)) {
-                    long available = 0;
-                    if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
-                        const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
-                        if (available / 1024. < kv + spill_bytes / mib + 1024 + 2560 + cfg.projector_mib)
-                            throw std::runtime_error("insufficient host memory for IQ3 Glimmer and KV reserve");
-                        break;
-                    }
+                const long long available = glimmer_os::mem_available_kib();
+                if (available >= 0) {
+                    const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                    if (available / 1024. < kv + spill_bytes / mib + 1024 + 2560 + cfg.projector_mib)
+                        throw std::runtime_error("insufficient host memory for IQ3 Glimmer and KV reserve");
                 }
             }
             fprintf(stderr, "glimmer iq3 plan: resident_mib=%.1f budget_mib=%.1f spill=%zu tensors %.1f MiB ubatch=%d free_mib=%.1f headroom_mib=%.0f\n",
                     resident / mib, budget_mib, iq3_spill_names.size(), spill_bytes / mib, iq3_ubatch, free_b / mib, headroom_mib);
         }
-        setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+        glimmer_os::setenv_default("BEL_GRAPH_CACHE_SLOTS", "4");
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
@@ -550,10 +540,10 @@ struct glimmer_engine::impl {
                 void * pinned = nullptr;
                 CU(cudaMallocHost(&pinned, bytes));
                 memcpy(pinned, t->data, bytes);
-                const size_t page = sysconf(_SC_PAGESIZE);
+                const size_t page = glimmer_os::page_size();
                 uintptr_t start_a = (uintptr_t(t->data) + page - 1) & ~(uintptr_t(page) - 1);
                 uintptr_t end_a = (uintptr_t(t->data) + ggml_nbytes(t)) & ~(uintptr_t(page) - 1);
-                if (end_a > start_a) madvise((void *) start_a, end_a - start_a, MADV_DONTNEED);
+                if (end_a > start_a) glimmer_os::drop_pages((void *) start_a, end_a - start_a);
                 const int id = id_of[item.first];
                 proj->dispatch = {iq3_matmul, proj.get(), false};
                 t->extra = &proj->dispatch;

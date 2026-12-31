@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "ggml-backend.h"
 #include "ggml-cuda/custom-dispatch.h"
+#include "../os_compat.h"
 #include <cstring>
 #include <memory>
 #include <string>
@@ -112,18 +113,8 @@ struct residency {
         if (free_mib >= needed_mib) return 0;
         if (!linear_host) {
             // Host admission control: never risk a system-wide OOM for a GPU encode.
-            double avail_mib = 0;
-            {
-                FILE * f = fopen("/proc/meminfo", "r");
-                if (f) {
-                    char line[128];
-                    while (fgets(line, sizeof(line), f)) {
-                        long kb = 0;
-                        if (sscanf(line, "MemAvailable: %ld", &kb) == 1) { avail_mib = double(kb) / 1024.0; break; }
-                    }
-                    fclose(f);
-                }
-            }
+            const long long avail_kib = glimmer_os::mem_available_kib();
+            const double avail_mib = avail_kib > 0 ? double(avail_kib) / 1024.0 : 0;
             const double need_host_mib = double(stored) / mib + 3072.0;
             if (avail_mib > 0 && avail_mib < need_host_mib) {
                 fprintf(stderr, "glimmer mmproj: linear eviction skipped, MemAvailable %.0f MiB < %.0f MiB\n", avail_mib, need_host_mib);
